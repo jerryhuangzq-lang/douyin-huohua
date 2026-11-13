@@ -1,6 +1,6 @@
 {
-  "url": "https://www.douyin.com/jingxuan",
-  "urlNeedle": "douyin.com",
+  "url": "https://www.douyin.com/chat?isPopup=1",
+  "urlNeedle": "douyin.com/chat",
   "emojiName": "续火花",
   "grayToken": "gray_normal",
   "reigniteToken": "重燃中",

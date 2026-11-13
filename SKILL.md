@@ -32,6 +32,9 @@ node scripts/huohua.js --run
 # Send to one chat only (exact name first, substring fallback)
 node scripts/huohua.js --run --only "是啊R^ose"
 
+# Same, but send even if the flame is not gray / not 重燃中
+node scripts/huohua.js --run --only "是啊R^ose" --force
+
 # Recover from a false-negative verification: mark this run's failures as sent
 node scripts/huohua.js --mark-failed
 
@@ -56,13 +59,14 @@ The launchd job runs outside the sandbox and does not need Claude running.
 
 ## Behaviour
 
-1. Reuse an existing `douyin.com` Chrome tab; open `https://www.douyin.com/jingxuan` if none exists.
-2. Open the message drawer (`[data-e2e=im-entry]`).
+1. Reuse an existing `douyin.com/chat` Chrome tab; open `https://www.douyin.com/chat?isPopup=1` if none exists.
+2. Wait for the full-page chat (search box and conversation rows present); reload once if it does not load.
 3. Scroll the whole conversation list (it is virtualised; only ~12 rows are mounted at a time) and classify every chat by flame icon and `重燃中` text.
-4. Focus the editor, open the emoji panel (`.messageMsgInputiconAction`), and click the sticker image (`.emojiEmojiItemimgBox`) whose description is `续火花`. Clicking the outer item does nothing; never use Enter to send.
-5. Success = the sticker image click returned without error. Do not verify by flame color or message count: the flame stays gray until the other side replies, and the virtualised message list lags behind. A click counts as sent.
-6. Done chats are recorded in `~/.douyin-huohua/last-run.json` keyed by date, so re-running the same day sends nothing twice.
-7. Results go to `~/.douyin-huohua/huohua.log` and a macOS notification; exit 1 if any chat failed, 2 on Chrome/login failure.
+4. Open each target by clicking its row in the conversation list (scan order, top to bottom; scroll down a page if not mounted, restart from the top once). The IM search is only a fallback. The row must match the name exactly. A chat counts as open only when `document.title` matches the target name (exact, else letters/digits only); otherwise nothing is sent.
+5. Focus the editor, open the emoji panel (`.messageMsgInputiconAction`), and click the sticker image (`.emojiEmojiItemimgBox`) whose description is `续火花`. Clicking the outer item does nothing; never use Enter to send.
+6. Success = the sticker image click returned without error. Do not verify by flame color or message count: the flame stays gray until the other side replies, and the virtualised message list lags behind. A click counts as sent.
+7. Done chats are recorded in `~/.douyin-huohua/last-run.json` keyed by date, so re-running the same day sends nothing twice.
+8. Results go to `~/.douyin-huohua/huohua.log` and a macOS notification; exit 1 if any chat failed, 2 on Chrome/login failure or when the run aborts because the page had no focus.
 
 ## Troubleshooting
 

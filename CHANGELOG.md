@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-11-13 - open chats by clicking list rows
+
+- After the scan, each target is opened by clicking its row in the conversation list, in scan order. The list is not reset between targets; a row that is not mounted is found by scrolling down a page, restarting from the top once.
+- The IM search is now only a fallback; its search cleanup (`returnToList`) runs only after a search-opened chat. The old row fallback after the search was removed.
+- New guard: a chat counts as open only when `document.title` equals the target name (exact, else letters/digits only), and the title is checked again right before the sticker click. A click that did not switch chats sends nothing.
+- `--self-test` covers 8 title cases.
+
+Result: not yet measured on a full run (search path took about 5.3 s per chat).
+
 ## 2026-10-19 - stop scanning once the page is old
 
 - After each page settles, the scan stops when every mounted row was last active more than 10 days ago (`OLD_DAYS`), then sending starts.

@@ -148,6 +148,9 @@ function jsSetSearch(text) {
 // Stop scanning once a whole page of rows was last active more than this many days ago.
 const OLD_DAYS = 10;
 
+// Abort a run after this many targets in a row failed because the page had no focus.
+const NO_FOCUS_LIMIT = 3;
+
 // Days since the last message from a row's time label ("刚刚", "28分钟前", "14:19",
 // "昨天 10:22", "周五", "07/17", "2025/10/26"); null when unrecognised.
 // Serialised into the page, so it must not reference anything outside itself.
@@ -250,6 +253,7 @@ function jsStartScan() {
 }
 
 async function scanAll() {
+  await ensureFocus(); // a background tab throttles the in-page scan timers
   await returnToList();
   runJs(jsStartScan());
   const done = await waitFor(
@@ -261,6 +265,7 @@ async function scanAll() {
   if (!done) throw new Error("conversation list scan timed out");
   const raw = runJs(`(function(){return JSON.stringify(Object.values(window.__huohuaScan.items))})()`);
   const items = JSON.parse(raw);
+  if (items.length === 0) throw new Error("conversation scan found no rows");
   runJs(`(function(){const S=${JSON.stringify(S)};const it=document.querySelector(S.conversationItem);let a=it;while(a&&a!==document.body){if(a.scrollHeight>a.clientHeight+20)break;a=a.parentElement}if(a)a.scrollTop=0;return 'OK'})()`);
   return items;
 }
@@ -277,7 +282,8 @@ async function ensureReady() {
     await sleep(5000);
   }
 
-  const imEntry = `(function(){return document.querySelector(${JSON.stringify(S.imEntry)})?'YES':'NO'})()`;
+  // The full-page chat (CFG.url) has no drawer to open: it is ready once its search box exists.
+  const imEntry = `(function(){return [...document.querySelectorAll('input')].some(i=>i.placeholder==='搜索')?'YES':'NO'})()`;
   let entry = await waitFor(imEntry, (v) => v === "YES", 20000, 1000);
   if (!entry) {
     // A cold Chrome start or a discarded tab can take far longer than 20 s; one
@@ -289,16 +295,9 @@ async function ensureReady() {
     }
     entry = await waitFor(imEntry, (v) => v === "YES", 60000, 1500);
   }
-  if (!entry) throw new Error("douyin page not loaded or not logged in (no im-entry)");
+  if (!entry) throw new Error("douyin chat page not loaded or not logged in (no search box)");
 
-  runJs(`(function(){${clickHelper}
-    const S=${JSON.stringify(S)};
-    if(document.querySelector(S.imDialog))return 'ALREADY_OPEN';
-    const e=document.querySelector(S.imEntry);
-    if(!e)return 'NO_ENTRY';
-    click(e);
-    return 'CLICKED';
-  })()`);
+  await ensureFocus();
 
   const ready = await waitFor(
     `(function(){return document.querySelectorAll(${JSON.stringify(S.conversationItem)}).length>0?'YES':'NO'})()`,
@@ -315,11 +314,13 @@ function jsClickTarget(target) {
   return `(function(){${clickHelper}
     const NAME=${JSON.stringify(target.name)};
     const norm=s=>(s||'').replace(/[^\\p{L}\\p{N}]/gu,'').toLowerCase();
-    // Search results are a 联系人 group and a 群聊 group; every row has a 发消息
-    // button that opens the chat. Only the contact whose name matches counts.
-    const group=[...document.querySelectorAll('.SearchPanelgroupbox')].find(g=>((g.querySelector('.SearchPanelgrouptitle')||{}).textContent||'').trim()==='联系人');
-    if(!group)return 'NOT_FOUND';
-    const rows=[...group.querySelectorAll('.SearchPanelitembox')];
+    // Search results are a 联系人 group and a 群聊 group; every row has a 发消息 button that
+    // opens the chat. Streaks exist in group chats too, so both count: contacts first, and
+    // the row's full name must match (exact, else letters/digits only).
+    const rank=g=>((g.querySelector('.SearchPanelgrouptitle')||{}).textContent||'').trim()==='联系人'?0:((g.querySelector('.SearchPanelgrouptitle')||{}).textContent||'').trim()==='群聊'?1:2;
+    const groups=[...document.querySelectorAll('.SearchPanelgroupbox')].filter(g=>rank(g)<2).sort((a,b)=>rank(a)-rank(b));
+    if(!groups.length)return 'NOT_FOUND';
+    const rows=groups.flatMap(g=>[...g.querySelectorAll('.SearchPanelitembox')]);
     const titleOf=r=>((r.querySelector('.SearchPanelitemtitle')||{}).textContent||'').trim();
     const row=rows.find(r=>titleOf(r)===NAME)||rows.find(r=>norm(NAME)!==''&&norm(titleOf(r))===norm(NAME));
     if(!row)return 'NOT_FOUND';
@@ -330,6 +331,86 @@ function jsClickTarget(target) {
   })()`;
 }
 
+// Fallback when the IM search is broken (it sometimes returns nothing until the page is
+// refreshed): the chat is still in the first page of the conversation list, so click its row.
+function jsClickRow(target) {
+  return `(function(){${clickHelper}
+    const S=${JSON.stringify(S)};
+    const NAME=${JSON.stringify(target.name)};
+    // Same naming as the scan: the title node, else the first text line (rows without the title class).
+    const nameOf=x=>{
+      const nm=x.querySelector(S.nameText);
+      const lines=(x.innerText||'').split('\\n').map(s=>s.trim()).filter(Boolean);
+      return ((nm?nm.textContent:lines[0])||'').trim();
+    };
+    // Exact only: target names come from this same title node during the scan, and a loose
+    // match could pick a look-alike contact ("YaOoO.h" for "YaOoO_h") that the title check cannot tell apart.
+    const it=[...document.querySelectorAll(S.conversationItem)].find(x=>nameOf(x)===NAME);
+    if(!it)return 'NOT_FOUND';
+    it.scrollIntoView({block:'center'});
+    click(it);
+    return 'CLICKED';
+  })()`;
+}
+
+const JS_PANEL_TITLES = `(function(){return [...document.querySelectorAll('.SearchPanelgroupbox')].map(g=>((g.querySelector('.SearchPanelgrouptitle')||{}).textContent||'').trim()+': '+[...g.querySelectorAll('.SearchPanelitemtitle')].map(r=>(r.textContent||'').trim()).join(' / ')).join(' || ')})()`;
+
+const JS_CLICK_ANY_ROW =`(function(){${clickHelper}const it=document.querySelector(${JSON.stringify(S.conversationItem)});if(!it)return 'NO_ROW';click(it);return 'CLICKED'})()`;
+
+const SCROLL_LIST_TOP =`(function(){const S=${JSON.stringify(S)};let a=document.querySelector(S.conversationItem);while(a&&a!==document.body){if(a.scrollHeight>a.clientHeight+20)break;a=a.parentElement}if(a)a.scrollTop=0;return 'OK'})()`;
+
+// Scroll the conversation list one page down: MOVED, BOTTOM (could not move) or NO_SCROLLER.
+const SCROLL_LIST_PAGE =`(function(){const S=${JSON.stringify(S)};let a=document.querySelector(S.conversationItem);while(a&&a!==document.body){if(a.scrollHeight>a.clientHeight+20)break;a=a.parentElement}if(!a||a===document.body)return 'NO_SCROLLER';const b=a.scrollTop;a.scrollTop=b+(a.clientHeight||600);return a.scrollTop>b+1?'MOVED':'BOTTOM'})()`;
+
+const normName = (s) => String(s || "").replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
+
+// The full-page chat sets document.title to the open chat's name ("" when none is open).
+function titleMatches(title, name) {
+  const t = String(title || "").trim();
+  const n = String(name || "").trim();
+  return t !== "" && (t === n || (normName(n) !== "" && normName(t) === normName(n)));
+}
+
+const JS_TITLE_EDITOR = `(function(){return JSON.stringify([document.title,!!document.querySelector(${JSON.stringify(S.editor)})])})()`;
+
+// Guards against sending to the previous chat when a click did not switch chats.
+async function waitChatOpen(target) {
+  let last = "";
+  const ok = await waitFor(
+    JS_TITLE_EDITOR,
+    (v) => {
+      const [title, hasEditor] = JSON.parse(v);
+      last = title;
+      return hasEditor && titleMatches(title, target.name);
+    },
+    5000,
+    250
+  );
+  // The title can flip before the chat pane re-renders its editor.
+  if (ok !== null) await sleep(300);
+  return { ok: ok !== null, title: last };
+}
+
+// Rows are clicked in scan order (top to bottom), so the list is not reset between targets:
+// the next target is on screen or further down. A sent chat jumps to the top and only shifts
+// rows above the remaining targets. At the bottom, restart from the top once, then give up.
+async function openByRow(target) {
+  let wrapped = false;
+  // ponytail: fixed 20-page cap (scan stops at ~10-day-old rows, a few pages); derive from scan if lists grow.
+  for (let i = 0; i < 20; i++) {
+    if (runJs(jsClickRow(target)) === "CLICKED") return true;
+    const r = runJs(SCROLL_LIST_PAGE);
+    if (r === "NO_SCROLLER") return false;
+    if (r === "BOTTOM") {
+      if (wrapped) return false;
+      wrapped = true;
+      runJs(SCROLL_LIST_TOP);
+    }
+    await sleep(500);
+  }
+  return false;
+}
+
 // Symbols and emoji break the IM search: search the longest letters/digits run only.
 function searchKey(name) {
   const parts = String(name).match(/[\p{L}\p{N}]+/gu) || [];
@@ -337,25 +418,93 @@ function searchKey(name) {
 }
 
 // The IM search only reacts while the page has focus; a background Chrome shows no results.
-async function ensureFocus() {
-  if (runJs("(function(){return document.hasFocus()?'Y':'N'})()") === "Y") return;
-  execFileSync("osascript", ["-e", 'tell application "Google Chrome" to activate']);
-  await sleep(800);
+function hasFocus() {
+  return runJs("(function(){return document.hasFocus()?'Y':'N'})()") === "Y";
+}
+
+// Raise Chrome and make the Douyin tab the visible one: a background tab has no focus.
+const FRONT_TAB_AS = `on run argv
+  set needle to item 1 of argv
+  tell application "Google Chrome"
+    activate
+    repeat with w in windows
+      set i to 0
+      repeat with t in tabs of w
+        set i to i + 1
+        if (URL of t) contains needle then
+          set active tab index of w to i
+          set index of w to 1
+          return "OK"
+        end if
+      end repeat
+    end repeat
+  end tell
+  return "NO_TAB"
+end run`;
+
+async function ensureFocus(force = false) {
+  if (!force && hasFocus()) return true;
+  execFileSync("osascript", ["-e", FRONT_TAB_AS, CFG.urlNeedle]);
+  await sleep(force ? 1500 : 800);
+  return hasFocus();
+}
+
+// Why opening a chat failed: tells "page has no focus" apart from "no such contact".
+function openFailure(panelSeen, focused) {
+  if (!focused) return { reason: "page has no focus (Chrome in background, tab hidden or screen locked)", noFocus: true };
+  if (!panelSeen) return { reason: "search returned no results", noFocus: false };
+  return { reason: "no contact or group with this name in search results", noFocus: false };
 }
 
 async function openChat(target) {
   await ensureFocus();
-  runJs(jsSetSearch(searchKey(target.name)));
-  await sleep(300);
-  runJs(`(function(){${clickHelper}const i=[...document.querySelectorAll('input')].find(x=>x.placeholder==='搜索');if(!i)return 'NO_SEARCH';click(i);i.focus();return 'OK'})()`);
-  await sleep(800);
-
-  // Only the first page of search results is checked; no scrolling on a miss.
-  for (let attempt = 0; attempt < 5; attempt++) {
-    if (runJs(jsClickTarget(target)) === "CLICKED") return true;
-    await sleep(600);
+  let mismatch = "";
+  if (await openByRow(target)) {
+    const opened = await waitChatOpen(target);
+    if (opened.ok) return { ok: true, via: "row" };
+    mismatch = opened.title;
   }
-  return false;
+  // Fallback: the IM search (slower; the row was not found or did not open the right chat).
+  await returnToList();
+  let panelSeen = false;
+  let seen = ""; // names the search panel showed on a miss, kept in the failure reason for debugging
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await ensureFocus(attempt > 0);
+    // Click the search box first, then type the name.
+    runJs(`(function(){${clickHelper}const i=[...document.querySelectorAll('input')].find(x=>x.placeholder==='搜索');if(!i)return 'NO_SEARCH';click(i);i.focus();return 'OK'})()`);
+    await sleep(400);
+    runJs(jsSetSearch(searchKey(target.name)));
+    panelSeen =
+      (await waitFor(
+        `(function(){return document.querySelectorAll('.SearchPanelgroupbox').length})()`,
+        (v) => Number(v) > 0,
+        3000,
+        300
+      )) !== null;
+    if (panelSeen) {
+      // Only the first page of search results is checked; no scrolling on a miss.
+      for (let i = 0; i < 3; i++) {
+        if (runJs(jsClickTarget(target)) === "CLICKED") {
+          const opened = await waitChatOpen(target);
+          if (opened.ok) return { ok: true, via: "search" };
+          const rowNote = mismatch ? `; row opened title ${JSON.stringify(mismatch)}` : "";
+          return { ok: false, reason: `opened chat title mismatch (title: ${JSON.stringify(opened.title)}${rowNote})` };
+        }
+        await sleep(400);
+      }
+      seen = runJs(JS_PANEL_TITLES).slice(0, 200);
+      break;
+    }
+    // A stuck search recovers once any chat has been opened: leave the search, open the first
+    // chat in the list (nothing is sent), then go back to the search box on the next attempt.
+    await returnToList();
+    runJs(JS_CLICK_ANY_ROW);
+    await sleep(800);
+  }
+  const focused = hasFocus();
+  if (mismatch) seen = `row opened title ${JSON.stringify(mismatch)}${seen ? "; " + seen : ""}`;
+  const failure = openFailure(panelSeen, focused);
+  return { ok: false, ...failure, reason: seen ? `${failure.reason} (saw: ${seen})` : failure.reason };
 }
 
 // Leave the chat and the search panel so the next target starts from the message list.
@@ -375,15 +524,20 @@ async function returnToList() {
 }
 
 async function sendTo(target) {
+  let result;
   try {
-    return await sendToInner(target);
+    result = await sendToInner(target);
+    return result;
   } finally {
-    await returnToList();
+    // A row-opened chat leaves the list in place; only the search path needs cleanup.
+    if (!result || !result.ok || result.via !== "row") await returnToList();
   }
 }
 
 async function sendToInner(target) {
-  if (!(await openChat(target))) return { ok: false, reason: "open chat: NOT_FOUND" };
+  const opened = await openChat(target);
+  if (!opened.ok) return { ok: false, reason: `open chat: ${opened.reason}`, noFocus: opened.noFocus };
+  const via = opened.via;
 
   const editorReady = await waitFor(
     `(function(){return document.querySelector(${JSON.stringify(S.editor)})?'YES':'NO'})()`,
@@ -413,6 +567,9 @@ async function sendToInner(target) {
   );
   if (!panel) return { ok: false, reason: "emoji panel did not open" };
 
+  const title = runJs("(function(){return document.title})()");
+  if (!titleMatches(title, target.name)) return { ok: false, reason: `chat changed before send (title: ${JSON.stringify(title)})` };
+
   const emojiClick = runJs(`(function(){
     const S=${JSON.stringify(S)};
     const NAME=${JSON.stringify(CFG.emojiName)};
@@ -432,7 +589,7 @@ async function sendToInner(target) {
   // Clicking the sticker image is the send action itself. Do not verify by
   // counting message nodes: the chat list is virtualised and lags behind.
   await sleep(800);
-  return { ok: true };
+  return { ok: true, via };
 }
 
 function selfTest() {
@@ -462,10 +619,20 @@ function selfTest() {
     const got = ageDays(label, now);
     if (got !== want) throw new Error(`self-test failed: ageDays(${JSON.stringify(label)}) expected ${want}, got ${got}`);
   }
+  if (!openFailure(true, false).noFocus || openFailure(false, true).noFocus || openFailure(true, true).noFocus) {
+    throw new Error("self-test failed: openFailure noFocus flag");
+  }
+  if (!/no results/.test(openFailure(false, true).reason) || !/no contact or group/.test(openFailure(true, true).reason)) {
+    throw new Error("self-test failed: openFailure reasons");
+  }
+  const titles = [["mY🌧", "mY🌧", true], ["YyYᰔᩚ", "YyYᰔᩚ", true], ["是啊R^ose", "是啊R^ose ", true], ["YaOoO_h", "YaOoO.h", true], ["", "catbb", false], ["Lindy", "catbb", false], ["🌧", "🌧", true], ["☁", "🌧", false]];
+  for (const [title, name, want] of titles) {
+    if (titleMatches(title, name) !== want) throw new Error(`self-test failed: titleMatches(${JSON.stringify(title)}, ${JSON.stringify(name)}) expected ${want}`);
+  }
   const slot = {};
   if (!takeScheduledSlot(slot) || slot.done !== true) throw new Error("self-test failed: first scheduled run not allowed");
   if (takeScheduledSlot(slot)) throw new Error("self-test failed: second scheduled run allowed");
-  console.log(`self-test passed (${cases.length} classification + 4 state + 2 day-key + 2 scheduled-slot cases)`);
+  console.log(`self-test passed (${cases.length} classification + 4 state + 2 day-key + ${ages.length} age + 3 open-failure + ${titles.length} title + 2 scheduled-slot cases)`);
 }
 
 async function main() {
@@ -543,9 +710,13 @@ async function main() {
     .filter((item) => item.need);
 
   if (only) {
+    // --force: ignore the flame state; a name the scan never reached is still tried via row walk / search.
+    const force = args.includes("--force");
+    const pool = force ? items.map((item) => ({ ...item, ...classify(item) })) : targets;
     const norm = (s) => String(s || "").trim().toLowerCase();
-    const exact = targets.filter((t) => norm(t.name) === norm(only));
-    targets = exact.length > 0 ? exact : targets.filter((t) => norm(t.name).includes(norm(only)));
+    const exact = pool.filter((t) => norm(t.name) === norm(only));
+    targets = exact.length > 0 ? exact : pool.filter((t) => norm(t.name).includes(norm(only)));
+    if (targets.length === 0 && force) targets = [{ name: only, avatarSrc: "" }];
     if (targets.length === 0) {
       console.log(`no target matching "${only}" (need gray flame or 重燃中)`);
       return;
@@ -566,7 +737,9 @@ async function main() {
 
   const results = [];
   log("run start");
-  for (const target of targets) {
+  let noFocusStreak = 0;
+  let untried = [];
+  for (const [idx, target] of targets.entries()) {
     const key = keyOf(target);
     if (isSent(state, target.name)) {
       log(`skip ${target.name}: already sent today`);
@@ -584,9 +757,16 @@ async function main() {
         log(`fail ${target.name}: ${result.reason}`);
         results.push({ name: target.name, ok: false, reason: result.reason });
       }
+      noFocusStreak = !result.ok && result.noFocus ? noFocusStreak + 1 : 0;
     } catch (err) {
       log(`fail ${target.name}: ${err.message}`);
       results.push({ name: target.name, ok: false, reason: err.message });
+      noFocusStreak = 0;
+    }
+    if (noFocusStreak >= NO_FOCUS_LIMIT) {
+      untried = targets.slice(idx + 1).filter((t) => !isSent(state, t.name));
+      log(`abort: ${NO_FOCUS_LIMIT} targets in a row failed with no page focus; ${untried.length} not tried`);
+      break;
     }
   }
 
@@ -598,22 +778,27 @@ async function main() {
   const skipped = skippedList.length;
   const failed = results.filter((r) => !r.ok);
 
-  if (failed.length === 0) {
+  const aborted = untried.length > 0 || noFocusStreak >= NO_FOCUS_LIMIT;
+  if (failed.length === 0 && !aborted) {
     state.done = true;
     delete state.failedAt;
   } else {
     state.failedAt = new Date().toISOString();
   }
   saveState(state);
-  const summary = `续火花: sent ${sent}, skipped ${skipped}, failed ${failed.length}`;
+  const summary = `续火花: sent ${sent}, skipped ${skipped}, failed ${failed.length}${aborted ? `, not tried ${untried.length} (aborted: no page focus)` : ""}`;
   console.log(summary);
   const names = (list) => (list.length ? list.map((r) => r.name).join("、") : "无");
   console.log(`已发送 (${sent}): ${names(sentList)}`);
   console.log(`未续火-今天已发过 (${skipped}): ${names(skippedList)}`);
   console.log(`失败 (${failed.length}): ${failed.length ? "" : "无"}`);
   for (const f of failed) console.log(`  FAIL ${f.name}: ${f.reason}`);
+  if (aborted) {
+    console.log(`中止: 连续 ${NO_FOCUS_LIMIT} 个目标页面没有焦点（Chrome 在后台、标签被切走或锁屏）。未处理 (${untried.length}): ${names(untried)}`);
+  }
   notify(summary);
-  if (failed.length > 0) process.exitCode = 1;
+  if (aborted) process.exitCode = 2;
+  else if (failed.length > 0) process.exitCode = 1;
 }
 
 main().catch((err) => {
