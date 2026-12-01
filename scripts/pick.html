@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>续火花名单</title>
+  <style nonce="__PICKER_NONCE__">
+    :root { color-scheme: light dark; font: 16px system-ui; accent-color: #bf451c; }
+    body { margin: 0; background: Canvas; color: CanvasText; }
+    main { max-width: 46rem; margin: auto; padding: 2rem 1rem; }
+    h1 { margin: 0 0 1rem; font-size: 1.65rem; }
+    [hidden] { display: none !important; }
+    .bar { display: flex; gap: .65rem; flex-wrap: wrap; align-items: center; margin: .8rem 0; }
+    .search { display: flex; gap: .5rem; align-items: center; flex: 1 1 15rem; }
+    input[type="search"] { flex: 1; min-width: 0; }
+    input[type="search"], button { font: inherit; padding: .4rem .65rem; }
+    fieldset { border: 1px solid GrayText; border-radius: .5rem; padding: .45rem .75rem .6rem; }
+    #rows { padding: 0; margin: 1rem 0; list-style: none; border-block: 1px solid GrayText; }
+    #rows li + li { border-top: 1px solid color-mix(in srgb, GrayText 40%, transparent); }
+    .row { display: flex; gap: .65rem; align-items: baseline; padding: .65rem .3rem; }
+    .row input { flex: none; }
+    .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .details { font-size: .87rem; text-align: end; }
+    #save { font-weight: 700; margin-inline-start: auto; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>续火花名单</h1>
+  <p id="status" role="status">扫描中…</p>
+  <form id="picker" hidden>
+    <div class="bar">
+      <label class="search">搜索会话 <input id="search" type="search" autocomplete="off"></label>
+      <button type="button" id="select-all">全选</button>
+      <button type="button" id="select-none">全不选</button>
+    </div>
+    <fieldset>
+      <legend>发送模式</legend>
+      <label><input type="radio" name="mode" value="manual" checked> 手动</label>
+      <label><input type="radio" name="mode" value="scheduled"> 定时</label>
+    </fieldset>
+    <ul id="rows" aria-label="会话名单"></ul>
+    <p id="empty" hidden>没有匹配的会话。</p>
+    <div class="bar">
+      <output id="count" aria-live="polite"></output>
+      <button type="submit" id="save">保存</button>
+    </div>
+  </form>
+</main>
+<script nonce="__PICKER_NONCE__">
+  const token = "__PICKER_TOKEN__";
+  const form = document.querySelector("#picker");
+  const status = document.querySelector("#status");
+  const search = document.querySelector("#search");
+  const list = document.querySelector("#rows");
+  const empty = document.querySelector("#empty");
+  const count = document.querySelector("#count");
+  const save = document.querySelector("#save");
+  const entries = [];
+  let preserved = 0;
+
+  function updateCount() {
+    const selected = entries.filter(({ checkbox }) => checkbox.checked).length;
+    count.textContent = preserved ? `已勾选 ${selected} 人，另保留 ${preserved} 人` : `已勾选 ${selected} 人`;
+  }
+
+  function filterRows() {
+    const query = search.value.trim().toLocaleLowerCase();
+    for (const { row, key } of entries) row.hidden = !key.includes(query);
+    empty.hidden = entries.some(({ row }) => !row.hidden);
+  }
+
+  function selectAll(checked) {
+    for (const { checkbox } of entries) if (!checkbox.disabled) checkbox.checked = checked;
+    updateCount();
+  }
+
+  async function load() {
+    try {
+      const response = await fetch("/scan", { headers: { "X-Picker-Token": token } });
+      if (!response.ok) throw new Error("Scan failed");
+      const model = await response.json();
+      const rows = document.createDocumentFragment();
+      for (const item of model.rows) {
+        const row = document.createElement("li");
+        const label = document.createElement("label");
+        label.className = "row";
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.value = item.name;
+        checkbox.checked = item.checked;
+        checkbox.disabled = item.disabled;
+        const name = document.createElement("span");
+        name.className = "name";
+        name.textContent = item.name;
+        const details = document.createElement("span");
+        details.className = "details";
+        details.textContent = [item.flame, item.unknownDate && "日期未知", item.disabled && "同名，已跳过"].filter(Boolean).join(" · ");
+        label.append(checkbox, name, details);
+        row.append(label);
+        rows.append(row);
+        entries.push({ row, checkbox, key: item.name.toLocaleLowerCase() });
+      }
+      list.append(rows);
+      preserved = model.preserved.length;
+      form.elements.mode.value = model.scheduled ? "scheduled" : "manual";
+      status.textContent = model.partial ? "扫描超时。保存时会保留未扫到的原有选择。" : "";
+      filterRows();
+      updateCount();
+      form.hidden = false;
+    } catch (_) {
+      status.textContent = "扫描失败。请确认 Chrome 已登录抖音私信，再重开选人页面。";
+    }
+  }
+
+  search.addEventListener("input", filterRows);
+  list.addEventListener("change", updateCount);
+  document.querySelector("#select-all").addEventListener("click", () => selectAll(true));
+  document.querySelector("#select-none").addEventListener("click", () => selectAll(false));
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    try {
+      const names = entries.filter(({ checkbox }) => checkbox.checked && !checkbox.disabled).map(({ checkbox }) => checkbox.value);
+      const scheduled = form.elements.mode.value === "scheduled";
+      const response = await fetch("/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Picker-Token": token },
+        body: JSON.stringify({ names, scheduled }),
+      });
+      if (!response.ok) throw new Error("Save failed");
+      const { count } = await response.json();
+      form.hidden = true;
+      status.textContent = `已保存 ${count} 人`;
+    } catch (_) {
+      status.textContent = "保存失败。请再试一次。";
+      save.disabled = false;
+    }
+  });
+
+  load();
+</script>
+</body>
+</html>

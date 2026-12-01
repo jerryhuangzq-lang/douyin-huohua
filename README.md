@@ -28,6 +28,8 @@ node scripts/huohua.js --self-test   # 确认环境正常，不碰 Chrome
 
 ```bash
 node scripts/huohua.js --self-test   # 纯逻辑自检，不碰 Chrome
+node scripts/huohua.js --pick-ui     # 在 Chrome 编辑名单和发送模式
+node scripts/huohua.js --pick        # 在终端编辑名单和发送模式
 node scripts/huohua.js --dry-run     # 只列出目标，不发送
 node scripts/huohua.js --run         # 发送
 node scripts/huohua.js --run --only "好友名"
@@ -36,16 +38,23 @@ node scripts/huohua.js --mark-failed          # 把本次运行里验证失败�
 node scripts/huohua.js --version
 ```
 
-首次使用请先 `--dry-run`。
+用 `--pick-ui` 在 Chrome 勾选最近 92 天聊过的会话，选择「手动」或「定时」后保存。页面只编辑名单。用 `--dry-run` 查看待发送名单，或用 `--run` 发给勾选会话。已有名单时，后台任务只在保存为定时模式后发送；还没有名单时，后台任务沿用灰火花和「重燃中」规则。保存空名单即可停发。
+
+在 macOS「快捷指令」中，添加「运行 Shell 脚本」并填入下面任一行（`<repo>` 换成本仓库路径）。无需打开终端。
+
+```sh
+<repo>/scripts/pick.command   # 改名单，不发送
+<repo>/scripts/run.command    # 按名单立即续火
+```
 
 ## 定时任务 / Scheduled job
 
 ```bash
-bash scripts/install.sh              # launchd 任务：醒着时每 10 分钟检查，每天最多成功跑一次
+bash scripts/install.sh              # launchd 任务：醒着时每 10 分钟检查，按北京时间每天最多尝试一次
 bash scripts/install.sh --uninstall
 ```
 
-机器睡眠期间错过的检查会在唤醒时合并触发；当天成功后不再实际执行，失败则以 1 小时冷却重试。launchd 标签默认为 `com.<你的用户名>.douyin-huohua`，可用环境变量覆盖（安装和卸载时要使用同一个值）：
+机器睡眠期间错过的检查会在唤醒时合并触发；定时任务开始时即记录当天的尝试，失败后可以用 `--run` 手动重试。launchd 标签默认为 `com.<你的用户名>.douyin-huohua`，可用环境变量覆盖（安装和卸载时要使用同一个值）：
 
 ```bash
 HUOHUA_LABEL=com.example.douyin-huohua bash scripts/install.sh

@@ -76,11 +76,8 @@ function keyOf(item) {
 
 function isSent(state, name) {
   const n = String(name).trim();
-  return Object.keys(state.sent).some((k) => {
-    const key = k.split("|")[0];
-    // Older entries stored the whole collapsed row ("name streak time preview").
-    return key === n || key.startsWith(n + " ");
-  });
+  // Keys are "name|avatar"; names may contain "|" themselves, so split at the last one.
+  return Object.keys(state.sent).some((k) => k.slice(0, k.lastIndexOf("|")).trim() === n);
 }
 
 // Douyin streak days reset on Beijing time, not on the laptop's timezone.
@@ -147,6 +144,8 @@ function jsSetSearch(text) {
 
 // Stop scanning once a whole page of rows was last active more than this many days ago.
 const OLD_DAYS = 10;
+const PICK_DAYS = 92;
+const PICK_SCAN_MS = 300000;
 
 // Abort a run after this many targets in a row failed because the page had no focus.
 const NO_FOCUS_LIMIT = 3;
@@ -175,7 +174,12 @@ function ageDays(label, now = new Date()) {
   return null;
 }
 
-function jsStartScan() {
+function withinPickWindow(age, cutoff = PICK_DAYS) {
+  return age === null || age <= cutoff;
+}
+
+// The picker scans farther than a send run.
+function jsStartScan(full = false) {
   return `(function(){${clickHelper}
     const S=${JSON.stringify(S)};
     const first=document.querySelector(S.conversationItem);
@@ -186,8 +190,13 @@ function jsStartScan() {
       sc=sc.parentElement;
     }
     if(!sc)return 'NO_SCROLLER';
-    window.__huohuaScan={items:{},done:false};
+    window.__huohuaScan={items:Object.create(null),done:false,partial:false,ambiguous:Object.create(null),slots:Object.create(null)};
+    const withinPickWindow=${withinPickWindow.toString()};
+    const ageDays=${ageDays.toString()};
+    const cutoff=${full ? PICK_DAYS : OLD_DAYS};
+    const deadline=Date.now()+${full ? PICK_SCAN_MS : 140000};
     const collect=()=>{
+      const scTop=sc.getBoundingClientRect().top;
       [...document.querySelectorAll(S.conversationItem)].forEach(it=>{
         const icon=it.querySelector(S.streakIcon);
         const av=it.querySelector('img:not(.commonStreakicon)');
@@ -196,10 +205,23 @@ function jsStartScan() {
         // innerText's first line can collapse name+streak+time into one string
         // while the drawer is mid-animation; the title node is stable.
         const name=((nm?nm.textContent:lines[0])||'').trim();
-        const key=name+'|'+(av?av.src:'');
+        if(!name)return;
+        // The list is virtualised, so one chat is seen on several pages. Its offset in the
+        // whole list tells re-mounts apart from a second chat with the same name (and maybe
+        // the same default avatar). A chat that moves mid-scan also looks doubled: skipping it is safe.
+        // Rows are ~70px tall; 30px tolerance absorbs subpixel drift and icons settling.
+        const y=it.getBoundingClientRect().top-scTop+sc.scrollTop;
+        const ys=(window.__huohuaScan.slots[name]??=[]);
+        if(!ys.some(v=>Math.abs(v-y)<=30))ys.push(y);
+        if(ys.length>1)window.__huohuaScan.ambiguous[name]=true;
+        const age=ageDays(it.querySelector(S.timeStr)?.textContent);
+        if(${full}&&!withinPickWindow(age,cutoff))return;
+        // Keyed by name alone: a late-loading avatar must not turn one chat into two items.
+        // Real same-name chats are caught by the offset check above.
+        const key=name;
         const prev=window.__huohuaScan.items[key];
         if(prev&&prev.iconSrc&&!icon)return;
-        window.__huohuaScan.items[key]={name,text:it.innerText||'',preview:lines[lines.length-1]||'',iconSrc:icon?icon.src:'',avatarSrc:av?av.src:''};
+        window.__huohuaScan.items[key]={name,text:it.innerText||'',preview:lines[lines.length-1]||'',iconSrc:icon?icon.src:'',avatarSrc:av?av.src:'',age};
       });
     };
     const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -221,56 +243,63 @@ function jsStartScan() {
       }
       collect();
     };
-    const ageDays=${ageDays.toString()};
     const allOld=()=>{
       const its=[...document.querySelectorAll(S.conversationItem)];
       return its.length>0&&its.every(it=>{
         const t=it.querySelector(S.timeStr);
         const a=ageDays(t?t.textContent:'');
-        return a!==null&&a>${OLD_DAYS};
+        return a!==null&&a>cutoff;
       });
     };
     (async()=>{
       sc.scrollTop=0;
       await settle();
       let top=0;
-      for(;;){
-        if(allOld())break;
-        top+=sc.clientHeight||600;
+      while(Date.now()<deadline){
+        if(allOld()){
+          window.__huohuaScan.done=true;
+          return;
+        }
+        // Step from where the list really is: scrollTop is clamped at the bottom, and a
+        // running total would jump past rows that lazy-load there.
+        top=sc.scrollTop+(sc.clientHeight||600);
         sc.scrollTop=top;
         await settle();
         if(sc.scrollTop+sc.clientHeight>=sc.scrollHeight-2){
           // The list lazy-loads older rows at the bottom; only finish once the height stops growing.
           const h=sc.scrollHeight;
           await sleep(1000);
-          if(sc.scrollHeight===h)break;
+          if(sc.scrollHeight===h){
+            window.__huohuaScan.done=true;
+            return;
+          }
         }
       }
+      window.__huohuaScan.partial=true;
       window.__huohuaScan.done=true;
     })();
     return 'STARTED';
   })()`;
 }
 
-async function scanAll() {
+async function scanAll(full = false) {
   await ensureFocus(); // a background tab throttles the in-page scan timers
   await returnToList();
-  runJs(jsStartScan());
+  runJs(jsStartScan(full));
   const done = await waitFor(
     `(function(){return window.__huohuaScan&&window.__huohuaScan.done?'YES':'NO'})()`,
     (v) => v === "YES",
-    150000,
+    full ? PICK_SCAN_MS + 10000 : 150000,
     500
   );
   if (!done) throw new Error("conversation list scan timed out");
-  const raw = runJs(`(function(){return JSON.stringify(Object.values(window.__huohuaScan.items))})()`);
-  const items = JSON.parse(raw);
-  if (items.length === 0) throw new Error("conversation scan found no rows");
+  const raw = runJs(`(function(){const scan=window.__huohuaScan;return JSON.stringify({items:Object.values(scan.items),partial:scan.partial,ambiguous:Object.keys(scan.ambiguous)})})()`);
+  const scan = JSON.parse(raw);
   runJs(`(function(){const S=${JSON.stringify(S)};const it=document.querySelector(S.conversationItem);let a=it;while(a&&a!==document.body){if(a.scrollHeight>a.clientHeight+20)break;a=a.parentElement}if(a)a.scrollTop=0;return 'OK'})()`);
-  return items;
+  return scan;
 }
 
-async function ensureReady() {
+async function ensureReady(full = false) {
   let probe = "";
   try {
     probe = runJs("(function(){return location.href})()");
@@ -307,32 +336,284 @@ async function ensureReady() {
   );
   if (!ready) throw new Error("private message list is empty (not logged in or failed to load)");
 
-  return scanAll();
+  return scanAll(full);
 }
 
-function jsClickTarget(target) {
-  return `(function(){${clickHelper}
-    const NAME=${JSON.stringify(target.name)};
-    const norm=s=>(s||'').replace(/[^\\p{L}\\p{N}]/gu,'').toLowerCase();
-    // Search results are a 联系人 group and a 群聊 group; every row has a 发消息 button that
-    // opens the chat. Streaks exist in group chats too, so both count: contacts first, and
-    // the row's full name must match (exact, else letters/digits only).
-    const rank=g=>((g.querySelector('.SearchPanelgrouptitle')||{}).textContent||'').trim()==='联系人'?0:((g.querySelector('.SearchPanelgrouptitle')||{}).textContent||'').trim()==='群聊'?1:2;
-    const groups=[...document.querySelectorAll('.SearchPanelgroupbox')].filter(g=>rank(g)<2).sort((a,b)=>rank(a)-rank(b));
-    if(!groups.length)return 'NOT_FOUND';
-    const rows=groups.flatMap(g=>[...g.querySelectorAll('.SearchPanelitembox')]);
-    const titleOf=r=>((r.querySelector('.SearchPanelitemtitle')||{}).textContent||'').trim();
-    const row=rows.find(r=>titleOf(r)===NAME)||rows.find(r=>norm(NAME)!==''&&norm(titleOf(r))===norm(NAME));
-    if(!row)return 'NOT_FOUND';
-    const btn=row.querySelector('.SearchPanelitemchat_btn');
-    if(!btn)return 'NOT_FOUND';
-    click(btn);
-    return 'CLICKED';
-  })()`;
+// Missing or legacy preferences default to manual mode.
+const LIST_FILE = path.join(STATE_DIR, "list.json");
+
+function parseList(list) {
+  if (!Array.isArray(list?.names) || list.names.some((name) => typeof name !== "string" || !name.trim())) return null;
+  return { names: new Set(list.names), scheduled: list.scheduled === true };
 }
 
-// Fallback when the IM search is broken (it sometimes returns nothing until the page is
-// refreshed): the chat is still in the first page of the conversation list, so click its row.
+function loadList() {
+  try {
+    return parseList(JSON.parse(fs.readFileSync(LIST_FILE, "utf8")));
+  } catch (error) {
+    return error.code === "ENOENT" ? undefined : null;
+  }
+}
+
+function saveList(names, scheduled) {
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  const pending = LIST_FILE + "." + process.pid;
+  fs.writeFileSync(pending, JSON.stringify({ updated: new Date().toISOString(), names: [...names], scheduled }, null, 2) + "\n", { mode: 0o600 });
+  fs.renameSync(pending, LIST_FILE);
+}
+
+function ambiguousNames(items, ambiguous = []) {
+  const result = new Set(ambiguous);
+  const seen = new Set();
+  for (const { name } of items) {
+    if (seen.has(name)) result.add(name);
+    seen.add(name);
+  }
+  return result;
+}
+
+// First pick: chats that have any flame or are 重燃中. Later picks: the saved list.
+function defaultPicked(item, saved) {
+  if (saved) return saved.has(item.name);
+  return Boolean(item.iconSrc) || classify(item).reignite;
+}
+
+// "3 5-7" toggles rows 3,5,6,7 (1-based); "a" = all, "n" = none. Returns false on bad input.
+function applyPickInput(picked, input) {
+  const s = input.trim().toLowerCase();
+  if (s === "a" || s === "n") {
+    picked.fill(s === "a");
+    return true;
+  }
+  const idx = [];
+  for (const tok of s.split(/[\s,，]+/).filter(Boolean)) {
+    const m = tok.match(/^(\d+)(?:-(\d+))?$/);
+    if (!m) return false;
+    const lo = +m[1];
+    const hi = m[2] ? +m[2] : lo;
+    if (lo < 1 || hi > picked.length || lo > hi) return false;
+    for (let i = lo; i <= hi; i++) idx.push(i - 1);
+  }
+  for (const i of idx) picked[i] = !picked[i];
+  return true;
+}
+
+function flameLabel(item) {
+  const c = classify(item);
+  if (c.reignite) return "重燃中";
+  if (c.gray) return "灰火花";
+  return item.iconSrc ? "火花" : "无";
+}
+
+async function pick() {
+  if (!process.stdin.isTTY) throw new Error("The picker requires an interactive terminal");
+  const { items, partial, ambiguous } = await ensureReady(true);
+  if (partial) console.log("扫描达到 5 分钟上限。未扫到的选择会保留。");
+  const preferences = loadList();
+  const saved = preferences?.names;
+  let scheduled = preferences?.scheduled ?? false;
+  const duplicates = ambiguousNames(items, ambiguous);
+  const picked = items.map((it) => !duplicates.has(it.name) && defaultPicked(it, saved));
+  const rl = require("readline").createInterface({ input: process.stdin, output: process.stdout });
+  const ask = (q) => new Promise((resolve) => {
+    const closed = () => resolve(null);
+    rl.once("close", closed);
+    rl.question(q, (reply) => {
+      rl.removeListener("close", closed);
+      resolve(reply.trim().toLowerCase());
+    });
+  });
+  try {
+    for (;;) {
+      console.log("");
+      items.forEach((it, i) => {
+        const dup = duplicates.has(it.name) ? "  ⚠ 同名，已跳过" : "";
+        const unknownDate = it.age === null ? "，日期未知" : "";
+        console.log(`${String(i + 1).padStart(3)}. [${picked[i] ? "x" : " "}] ${it.name}  (${flameLabel(it)}${unknownDate})${dup}`);
+      });
+      console.log(`\n已勾选 ${picked.filter(Boolean).length}/${items.length} · 发送模式：${scheduled ? "定时" : "手动"}`);
+      const ans = await ask("编号切换，a 全选，n 全不选，m 切换发送模式，回车保存，q 放弃: ");
+      if (ans === null || ans === "q") {
+        console.log("未保存");
+        return;
+      }
+      if (ans === "") break;
+      if (ans === "m") {
+        scheduled = !scheduled;
+        continue;
+      }
+      if (!applyPickInput(picked, ans)) console.log("看不懂这个输入，再来一次");
+      items.forEach(({ name }, i) => {
+        if (duplicates.has(name)) picked[i] = false;
+      });
+    }
+  } finally {
+    rl.close();
+  }
+  const names = new Set(items.filter((_, i) => picked[i]).map((it) => it.name));
+  const seen = new Set(items.map((it) => it.name));
+  if (saved && partial) for (const name of saved) if (!seen.has(name) && !duplicates.has(name)) names.add(name);
+  saveList(names, scheduled);
+  console.log(`已保存 ${names.size} 个会话，发送模式：${scheduled ? "定时" : "手动"}`);
+}
+
+function pickerRequestAllowed({ address, host, origin, token }, port, expectedToken) {
+  const localHost = `127.0.0.1:${port}`;
+  if (address !== "127.0.0.1" || host !== localHost) return false;
+  if (origin !== undefined && origin !== `http://${localHost}`) return false;
+  if (expectedToken === undefined) return true;
+  if (typeof token !== "string") return false;
+  const actual = Buffer.from(token);
+  const expected = Buffer.from(expectedToken);
+  return actual.length === expected.length && require("node:crypto").timingSafeEqual(actual, expected);
+}
+
+function pickerModel({ items, partial, ambiguous }, preferences) {
+  const saved = preferences?.names;
+  const duplicates = ambiguousNames(items, ambiguous);
+  const rows = items.map((item) => ({
+    name: item.name,
+    flame: flameLabel(item),
+    unknownDate: item.age === null,
+    disabled: duplicates.has(item.name),
+    checked: !duplicates.has(item.name) && defaultPicked(item, saved),
+  }));
+  const seen = new Set(items.map(({ name }) => name));
+  const preserved = partial && saved ? [...saved].filter((name) => !seen.has(name) && !duplicates.has(name)) : [];
+  return { rows, partial, preserved, scheduled: preferences?.scheduled ?? false };
+}
+
+function pickerSelection(payload, { rows, preserved }) {
+  if (!Array.isArray(payload?.names) || typeof payload.scheduled !== "boolean") return null;
+  const allowed = new Set(rows.filter(({ disabled }) => !disabled).map(({ name }) => name));
+  for (const name of preserved) allowed.add(name);
+  if (payload.names.some((name) => typeof name !== "string" || !allowed.has(name))) return null;
+  return new Set([...payload.names, ...preserved]);
+}
+
+async function pickUi() {
+  const { createServer } = require("node:http");
+  const { randomBytes } = require("node:crypto");
+  const token = randomBytes(32).toString("hex");
+  const nonce = randomBytes(18).toString("base64");
+  const page = fs.readFileSync(path.join(__dirname, "pick.html"), "utf8")
+    .replaceAll("__PICKER_TOKEN__", token).replaceAll("__PICKER_NONCE__", nonce);
+  const idleMs = 15 * 60 * 1000;
+  const maxBodyBytes = 1024 * 1024;
+  const sockets = new Set();
+  let idle;
+  let port;
+  let url;
+  let scan;
+  let committed = false;
+
+  const server = createServer((req, res) => {
+    function reply(status, body, html = false) {
+      if (res.destroyed) return;
+      res.writeHead(status, {
+        "Content-Type": html ? "text/html; charset=utf-8" : "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+        Connection: "close",
+      });
+      res.end(html ? body : JSON.stringify(body));
+    }
+
+    async function handle() {
+      const pageRequest = req.method === "GET" && req.url === "/";
+      const scanRequest = req.method === "GET" && req.url === "/scan";
+      const saveRequest = req.method === "POST" && req.url === "/save";
+      const request = {
+        address: req.socket.remoteAddress,
+        host: req.headers.host,
+        origin: req.headers.origin,
+        token: req.headers["x-picker-token"],
+      };
+      const hosts = req.rawHeaders.filter((header, i) => i % 2 === 0 && header.toLowerCase() === "host");
+      if (hosts.length !== 1 || !pickerRequestAllowed(request, port, scanRequest || saveRequest ? token : undefined)) {
+        return reply(403, { error: "Forbidden" });
+      }
+      if (!pageRequest && !scanRequest && !saveRequest) return reply(404, { error: "Not found" });
+      resetIdle();
+      if (pageRequest) return reply(200, page, true);
+      if (scanRequest) {
+        scan ??= ensureReady(true).then((result) => {
+          const model = pickerModel(result, loadList());
+          if (server.listening) {
+            try { execFileSync("osascript", ["-e", FRONT_TAB_AS, url]); } catch (_) {}
+          }
+          return model;
+        }).catch((error) => {
+          scan = undefined; // let a page reload retry instead of replaying the failure
+          throw error;
+        });
+        return reply(200, await scan);
+      }
+
+      if (req.headers["content-type"] !== "application/json") return reply(415, { error: "Expected application/json" });
+      if (!scan || committed) return reply(409, { error: "Picker unavailable" });
+      if (Number(req.headers["content-length"]) > maxBodyBytes) return reply(413, { error: "Request too large" });
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > maxBodyBytes) return reply(413, { error: "Request too large" });
+        chunks.push(chunk);
+      }
+      let payload;
+      try {
+        payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      } catch (_) {
+        return reply(400, { error: "Invalid JSON" });
+      }
+      const names = pickerSelection(payload, await scan);
+      if (committed) return reply(409, { error: "Picker unavailable" });
+      if (!names) return reply(400, { error: "Invalid selection" });
+      saveList(names, payload.scheduled);
+      committed = true;
+      res.once("finish", () => {
+        server.close();
+        for (const socket of sockets) if (socket !== req.socket) socket.destroy();
+      });
+      reply(200, { count: names.size });
+    }
+
+    handle().catch((error) => {
+      console.error(`Picker: ${error.message}`);
+      reply(500, { error: "Picker could not complete the request" });
+    });
+  });
+
+  function resetIdle() {
+    clearTimeout(idle);
+    idle = setTimeout(() => {
+      server.close();
+      for (const socket of sockets) socket.destroy();
+    }, idleMs);
+  }
+
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  server.on("close", () => clearTimeout(idle));
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  port = server.address().port;
+  url = `http://127.0.0.1:${port}`;
+  resetIdle();
+  try {
+    execFileSync("/usr/bin/open", ["-a", "Google Chrome", url]);
+  } catch (error) {
+    server.close();
+    throw error;
+  }
+}
+
 function jsClickRow(target) {
   return `(function(){${clickHelper}
     const S=${JSON.stringify(S)};
@@ -345,30 +626,23 @@ function jsClickRow(target) {
     };
     // Exact only: target names come from this same title node during the scan, and a loose
     // match could pick a look-alike contact ("YaOoO.h" for "YaOoO_h") that the title check cannot tell apart.
-    const it=[...document.querySelectorAll(S.conversationItem)].find(x=>nameOf(x)===NAME);
-    if(!it)return 'NOT_FOUND';
+    const matches=[...document.querySelectorAll(S.conversationItem)].filter(x=>nameOf(x)===NAME);
+    if(matches.length!==1)return matches.length?'AMBIGUOUS':'NOT_FOUND';
+    const it=matches[0];
     it.scrollIntoView({block:'center'});
     click(it);
     return 'CLICKED';
   })()`;
 }
 
-const JS_PANEL_TITLES = `(function(){return [...document.querySelectorAll('.SearchPanelgroupbox')].map(g=>((g.querySelector('.SearchPanelgrouptitle')||{}).textContent||'').trim()+': '+[...g.querySelectorAll('.SearchPanelitemtitle')].map(r=>(r.textContent||'').trim()).join(' / ')).join(' || ')})()`;
-
-const JS_CLICK_ANY_ROW =`(function(){${clickHelper}const it=document.querySelector(${JSON.stringify(S.conversationItem)});if(!it)return 'NO_ROW';click(it);return 'CLICKED'})()`;
-
 const SCROLL_LIST_TOP =`(function(){const S=${JSON.stringify(S)};let a=document.querySelector(S.conversationItem);while(a&&a!==document.body){if(a.scrollHeight>a.clientHeight+20)break;a=a.parentElement}if(a)a.scrollTop=0;return 'OK'})()`;
 
 // Scroll the conversation list one page down: MOVED, BOTTOM (could not move) or NO_SCROLLER.
 const SCROLL_LIST_PAGE =`(function(){const S=${JSON.stringify(S)};let a=document.querySelector(S.conversationItem);while(a&&a!==document.body){if(a.scrollHeight>a.clientHeight+20)break;a=a.parentElement}if(!a||a===document.body)return 'NO_SCROLLER';const b=a.scrollTop;a.scrollTop=b+(a.clientHeight||600);return a.scrollTop>b+1?'MOVED':'BOTTOM'})()`;
 
-const normName = (s) => String(s || "").replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
-
-// The full-page chat sets document.title to the open chat's name ("" when none is open).
+// The full-page chat sets document.title to the open chat's name.
 function titleMatches(title, name) {
-  const t = String(title || "").trim();
-  const n = String(name || "").trim();
-  return t !== "" && (t === n || (normName(n) !== "" && normName(t) === normName(n)));
+  return Boolean(name) && String(title || "").trim() === String(name).trim();
 }
 
 const JS_TITLE_EDITOR = `(function(){return JSON.stringify([document.title,!!document.querySelector(${JSON.stringify(S.editor)})])})()`;
@@ -396,11 +670,18 @@ async function waitChatOpen(target) {
 // rows above the remaining targets. At the bottom, restart from the top once, then give up.
 async function openByRow(target) {
   let wrapped = false;
-  // ponytail: fixed 20-page cap (scan stops at ~10-day-old rows, a few pages); derive from scan if lists grow.
-  for (let i = 0; i < 20; i++) {
-    if (runJs(jsClickRow(target)) === "CLICKED") return true;
-    const r = runJs(SCROLL_LIST_PAGE);
+  // ponytail: 400-page cap (~4800 rows) only guards against a scroller that never reports BOTTOM.
+  for (let i = 0; i < 400; i++) {
+    const row = runJs(jsClickRow(target));
+    if (row === "AMBIGUOUS") throw new Error("Conversation name is ambiguous");
+    if (row === "CLICKED") return true;
+    let r = runJs(SCROLL_LIST_PAGE);
     if (r === "NO_SCROLLER") return false;
+    if (r === "BOTTOM") {
+      // Older rows lazy-load at the bottom: give them a moment before treating it as the end.
+      await sleep(1500);
+      r = runJs(SCROLL_LIST_PAGE);
+    }
     if (r === "BOTTOM") {
       if (wrapped) return false;
       wrapped = true;
@@ -411,13 +692,7 @@ async function openByRow(target) {
   return false;
 }
 
-// Symbols and emoji break the IM search: search the longest letters/digits run only.
-function searchKey(name) {
-  const parts = String(name).match(/[\p{L}\p{N}]+/gu) || [];
-  return parts.reduce((best, p) => (p.length > best.length ? p : best), "") || String(name);
-}
-
-// The IM search only reacts while the page has focus; a background Chrome shows no results.
+// A background tab has no focus and its virtualised list stops rendering new rows.
 function hasFocus() {
   return runJs("(function(){return document.hasFocus()?'Y':'N'})()") === "Y";
 }
@@ -449,62 +724,18 @@ async function ensureFocus(force = false) {
   return hasFocus();
 }
 
-// Why opening a chat failed: tells "page has no focus" apart from "no such contact".
-function openFailure(panelSeen, focused) {
-  if (!focused) return { reason: "page has no focus (Chrome in background, tab hidden or screen locked)", noFocus: true };
-  if (!panelSeen) return { reason: "search returned no results", noFocus: false };
-  return { reason: "no contact or group with this name in search results", noFocus: false };
-}
+const NO_FOCUS_REASON = "page has no focus (Chrome in background, tab hidden or screen locked)";
 
+// The IM search often hangs, so chats are only ever opened by walking the conversation list.
 async function openChat(target) {
   await ensureFocus();
-  let mismatch = "";
-  if (await openByRow(target)) {
-    const opened = await waitChatOpen(target);
-    if (opened.ok) return { ok: true, via: "row" };
-    mismatch = opened.title;
+  if (!(await openByRow(target))) {
+    const focused = hasFocus();
+    return { ok: false, noFocus: !focused, reason: focused ? "not found in the chat list" : NO_FOCUS_REASON };
   }
-  // Fallback: the IM search (slower; the row was not found or did not open the right chat).
-  await returnToList();
-  let panelSeen = false;
-  let seen = ""; // names the search panel showed on a miss, kept in the failure reason for debugging
-  for (let attempt = 0; attempt < 3; attempt++) {
-    await ensureFocus(attempt > 0);
-    // Click the search box first, then type the name.
-    runJs(`(function(){${clickHelper}const i=[...document.querySelectorAll('input')].find(x=>x.placeholder==='搜索');if(!i)return 'NO_SEARCH';click(i);i.focus();return 'OK'})()`);
-    await sleep(400);
-    runJs(jsSetSearch(searchKey(target.name)));
-    panelSeen =
-      (await waitFor(
-        `(function(){return document.querySelectorAll('.SearchPanelgroupbox').length})()`,
-        (v) => Number(v) > 0,
-        3000,
-        300
-      )) !== null;
-    if (panelSeen) {
-      // Only the first page of search results is checked; no scrolling on a miss.
-      for (let i = 0; i < 3; i++) {
-        if (runJs(jsClickTarget(target)) === "CLICKED") {
-          const opened = await waitChatOpen(target);
-          if (opened.ok) return { ok: true, via: "search" };
-          const rowNote = mismatch ? `; row opened title ${JSON.stringify(mismatch)}` : "";
-          return { ok: false, reason: `opened chat title mismatch (title: ${JSON.stringify(opened.title)}${rowNote})` };
-        }
-        await sleep(400);
-      }
-      seen = runJs(JS_PANEL_TITLES).slice(0, 200);
-      break;
-    }
-    // A stuck search recovers once any chat has been opened: leave the search, open the first
-    // chat in the list (nothing is sent), then go back to the search box on the next attempt.
-    await returnToList();
-    runJs(JS_CLICK_ANY_ROW);
-    await sleep(800);
-  }
-  const focused = hasFocus();
-  if (mismatch) seen = `row opened title ${JSON.stringify(mismatch)}${seen ? "; " + seen : ""}`;
-  const failure = openFailure(panelSeen, focused);
-  return { ok: false, ...failure, reason: seen ? `${failure.reason} (saw: ${seen})` : failure.reason };
+  const opened = await waitChatOpen(target);
+  if (opened.ok) return { ok: true, via: "row" };
+  return { ok: false, reason: `opened chat title mismatch (title: ${JSON.stringify(opened.title)})` };
 }
 
 // Leave the chat and the search panel so the next target starts from the message list.
@@ -572,6 +803,7 @@ async function sendToInner(target) {
 
   const emojiClick = runJs(`(function(){
     const S=${JSON.stringify(S)};
+    if(document.title.trim()!==${JSON.stringify(target.name.trim())})return 'CHAT_CHANGED';
     const NAME=${JSON.stringify(CFG.emojiName)};
     const ce=document.querySelector(S.editor);
     if(ce)ce.focus();
@@ -592,6 +824,30 @@ async function sendToInner(target) {
   return { ok: true, via };
 }
 
+// Saved chats outside the scanned window are still walked to in the conversation list.
+function listTargets(items, list, ambiguous = []) {
+  if (!list) return [];
+  const duplicates = ambiguousNames(items, ambiguous);
+  const targets = items
+    .filter(({ name }) => list.has(name) && !duplicates.has(name))
+    .map((item) => ({ ...item, ...classify(item) }));
+  const seen = new Set(items.map(({ name }) => name));
+  for (const name of list) {
+    if (!seen.has(name) && !duplicates.has(name)) targets.push({ name, avatarSrc: "" });
+  }
+  return targets;
+}
+
+function legacySchedule(scheduled, list) {
+  return scheduled && list === undefined;
+}
+
+function legacyScheduleTargets(items, ambiguous) {
+  const duplicates = ambiguousNames(items, ambiguous);
+  return items.map((item) => ({ ...item, ...classify(item) }))
+    .filter(({ name, need }) => need && !duplicates.has(name));
+}
+
 function selfTest() {
   const cases = [
     [{ iconSrc: "x/gray_normal.png", text: "A\n[续火花]" }, { need: true, gray: true }],
@@ -606,11 +862,11 @@ function selfTest() {
       if (got[k] !== v) throw new Error(`self-test failed: ${JSON.stringify(item)} expected ${k}=${v}, got ${got[k]}`);
     }
   }
-  const st = { sent: { "catbb|u": 1, "adee_7 🎀 何蓝天 5 天后消失|u": 2, "Yuy_1res 重燃中 1/3|u": 3 } };
+  const st = { sent: { "catbb|u": 1, "Alex Bob|u": 2, "A|B|https://x/a.png": 3, "marked|": 4 } };
   if (!isSent(st, "catbb")) throw new Error("self-test failed: exact name not matched");
-  if (!isSent(st, "adee_7 🎀 何蓝天")) throw new Error("self-test failed: legacy collapsed key not matched");
-  if (!isSent(st, "Yuy_1res")) throw new Error("self-test failed: legacy key with same prefix not matched");
-  if (isSent(st, "Yuy")) throw new Error("self-test failed: prefix collision");
+  if (isSent(st, "Alex")) throw new Error("self-test failed: prefix of another sent name matched");
+  if (!isSent(st, "A|B") || isSent(st, "A")) throw new Error("self-test failed: name containing |");
+  if (!isSent(st, "marked")) throw new Error("self-test failed: --mark-sent key not matched");
   if (dayKey(new Date("2026-10-17T15:59:00Z")) !== "2026-10-17") throw new Error("self-test failed: Beijing day boundary (before midnight)");
   if (dayKey(new Date("2026-10-17T16:00:00Z")) !== "2026-10-18") throw new Error("self-test failed: Beijing day boundary (midnight)");
   const now = new Date(2026, 9, 19, 12, 0); // Monday
@@ -619,20 +875,52 @@ function selfTest() {
     const got = ageDays(label, now);
     if (got !== want) throw new Error(`self-test failed: ageDays(${JSON.stringify(label)}) expected ${want}, got ${got}`);
   }
-  if (!openFailure(true, false).noFocus || openFailure(false, true).noFocus || openFailure(true, true).noFocus) {
-    throw new Error("self-test failed: openFailure noFocus flag");
-  }
-  if (!/no results/.test(openFailure(false, true).reason) || !/no contact or group/.test(openFailure(true, true).reason)) {
-    throw new Error("self-test failed: openFailure reasons");
-  }
-  const titles = [["mY🌧", "mY🌧", true], ["YyYᰔᩚ", "YyYᰔᩚ", true], ["是啊R^ose", "是啊R^ose ", true], ["YaOoO_h", "YaOoO.h", true], ["", "catbb", false], ["Lindy", "catbb", false], ["🌧", "🌧", true], ["☁", "🌧", false]];
+  const titles = [["mY🌧", "mY🌧", true], ["YyYᰔᩚ", "YyYᰔᩚ", true], ["是啊R^ose", "是啊R^ose ", true], ["YaOoO_h", "YaOoO.h", false], ["", "catbb", false], ["Lindy", "catbb", false], ["🌧", "🌧", true], ["☁", "🌧", false]];
   for (const [title, name, want] of titles) {
     if (titleMatches(title, name) !== want) throw new Error(`self-test failed: titleMatches(${JSON.stringify(title)}, ${JSON.stringify(name)}) expected ${want}`);
   }
   const slot = {};
   if (!takeScheduledSlot(slot) || slot.done !== true) throw new Error("self-test failed: first scheduled run not allowed");
   if (takeScheduledSlot(slot)) throw new Error("self-test failed: second scheduled run allowed");
-  console.log(`self-test passed (${cases.length} classification + 4 state + 2 day-key + ${ages.length} age + 3 open-failure + ${titles.length} title + 2 scheduled-slot cases)`);
+
+  const rows = [
+    { name: "lit", iconSrc: "x/normal_normal.png", text: "lit" },
+    { name: "gray", iconSrc: "x/gray_normal.png", text: "gray" },
+    { name: "re", iconSrc: "", text: "re\n重燃中 1/3" },
+    { name: "none", iconSrc: "", text: "none" },
+  ];
+  const eq = (a, b, what) => {
+    if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`self-test failed: ${what}: got ${JSON.stringify(a)}`);
+  };
+  eq(rows.map((r) => defaultPicked(r, null)), [true, true, true, false], "first-time default picks");
+  eq(rows.map((r) => defaultPicked(r, new Set(["none"]))), [false, false, false, true], "saved list restores picks");
+  eq(listTargets(rows, null).map((t) => t.name), [], "no list sends nothing");
+  eq(listTargets(rows, new Set()).map((t) => t.name), [], "empty list sends nothing");
+  eq(listTargets(rows, new Set(["lit", "gray", "none", "gone"])).map((t) => t.name), ["lit", "gray", "none", "gone"], "list targets");
+  eq([withinPickWindow(92), withinPickWindow(93), withinPickWindow(null)], [true, false, true], "92-day inclusive boundary");
+  eq([parseList({names: ["gray"]}).scheduled, parseList({names: ["gray"], scheduled: true}).scheduled, parseList({names: [12]})], [false, true, null], "saved send mode");
+  eq(listTargets([...rows, {...rows[1], avatarSrc: "other"}], new Set(["gray", "lit", "none"])).map(t => t.name), ["lit", "none"], "skip duplicate names and honor checked chats");
+  eq([titleMatches("a-b", "ab"), titleMatches("same", "same")], [false, true], "exact title verification");
+  const pickerRequest = { address: "127.0.0.1", host: "127.0.0.1:49152", origin: "http://127.0.0.1:49152", token: "correct" };
+  eq(pickerRequestAllowed(pickerRequest, 49152, "correct"), true, "valid loopback picker request");
+  eq(pickerRequestAllowed({ ...pickerRequest, host: "other.test:49152" }, 49152, "correct"), false, "reject wrong Host");
+  eq(pickerRequestAllowed({ ...pickerRequest, address: "192.0.2.1" }, 49152, "correct"), false, "reject non-loopback");
+  eq(pickerRequestAllowed({ ...pickerRequest, origin: "https://other.test" }, 49152, "correct"), false, "reject cross-origin");
+  eq([pickerRequestAllowed({ ...pickerRequest, token: "" }, 49152, "correct"), pickerRequestAllowed({ ...pickerRequest, token: "forged!" }, 49152, "correct")], [false, false], "reject missing and incorrect tokens");
+  const model = pickerModel({ items: [...rows, { ...rows[1] }], partial: true }, { names: new Set(["gray", "none", "unseen"]), scheduled: true });
+  eq([model.rows[1].disabled, model.rows[1].checked, model.rows[3].checked, model.scheduled], [true, false, true, true], "picker defaults and duplicate protection");
+  eq([...pickerSelection({ names: ["none", "none"], scheduled: false }, model)], ["none", "unseen"], "deduplicate and retain old unseen names after a partial scan");
+  eq([pickerSelection({ names: ["other"], scheduled: true }, model), pickerSelection({ names: ["gray"], scheduled: true }, model), pickerSelection({ names: [], scheduled: "true" }, model)], [null, null, null], "reject injected names, duplicates and invalid mode");
+  eq([...pickerSelection({ names: [], scheduled: false }, pickerModel({ items: rows, partial: false }, { names: new Set(["unseen"]) }))], [], "complete scan drops stale names");
+  eq([legacySchedule(true, undefined), legacySchedule(true, null), legacySchedule(true, parseList({ names: [] })), legacySchedule(false, undefined)], [true, false, false, false], "legacy fallback only for scheduled runs with missing file");
+  eq(legacyScheduleTargets([...rows, { ...rows[1] }], []).map(t => t.name), ["re"], "legacy fallback only sends gray or reigniting and skips duplicates");
+  const p = [false, false, false, false];
+  eq([applyPickInput(p, "1 3-4"), p], [true, [true, false, true, true]], "toggle range");
+  eq([applyPickInput(p, "1"), p], [true, [false, false, true, true]], "toggle off");
+  eq([applyPickInput(p, "a"), p], [true, [true, true, true, true]], "all");
+  eq([applyPickInput(p, "n"), p], [true, [false, false, false, false]], "none");
+  eq([applyPickInput(p, "5"), applyPickInput(p, "0"), applyPickInput(p, "x"), p], [false, false, false, [false, false, false, false]], "bad input ignored");
+  console.log(`self-test passed (${cases.length} classification + 4 state + 2 day-key + ${ages.length} age + ${titles.length} title + 2 scheduled-slot + 14 list, mode and cutoff + 11 picker and legacy schedule cases)`);
 }
 
 async function main() {
@@ -645,8 +933,15 @@ async function main() {
     selfTest();
     return;
   }
-  // Only commands that touch state migrate it; --version/--self-test/usage do no state I/O.
-  if (["--mark-failed", "--mark-sent", "--dry-run", "--run"].some((f) => args.includes(f))) {
+  if (args.includes("--pick-ui")) {
+    await pickUi();
+    return;
+  }
+  if (args.includes("--pick")) {
+    await pick();
+    return;
+  }
+  if (!args.includes("--dry-run") && ["--mark-failed", "--mark-sent", "--run"].some((flag) => args.includes(flag))) {
     migrateLegacyState();
   }
 
@@ -685,53 +980,52 @@ async function main() {
   const dryRun = args.includes("--dry-run");
   const hasRun = args.includes("--run");
   if (!dryRun && !hasRun) {
-    console.log("usage: huohua.js --dry-run | --run | --self-test | --version | --mark-sent NAME... | --mark-failed [--only NAME]");
+    console.log("usage: huohua.js --pick-ui | --pick | --dry-run | --run | --self-test | --version | --mark-sent NAME... | --mark-failed [--only NAME]");
     process.exitCode = 64;
     return;
   }
 
   const onlyIdx = args.indexOf("--only");
-  const only = onlyIdx >= 0 ? args[onlyIdx + 1] : (args.find((a) => a.startsWith("--only=")) || "").split("=")[1] || null;
+  const onlyArg = args.find((a) => a.startsWith("--only="));
+  const only = onlyIdx >= 0 ? args[onlyIdx + 1] : onlyArg?.slice("--only=".length);
+  if ((onlyIdx >= 0 || onlyArg) && (!only || only.startsWith("--"))) throw new Error("--only requires an exact conversation name");
+  const scheduled = args.includes("--scheduled");
+  const list = loadList();
+  if (list === null) throw new Error(`send list ${LIST_FILE} is unreadable; fix or re-save it with --pick-ui`);
+  const legacy = legacySchedule(scheduled, list);
+  if (!legacy && (!list?.names.size || (scheduled && !list.scheduled))) {
+    if (!scheduled || dryRun) console.log("没有启用的发送名单。用 --pick 勾选会话并设置发送模式。");
+    return;
+  }
 
   const state = loadState();
   activeState = state;
-
-  // launchd fires this every 10 min (and on wake); a scheduled run claims the
-  // day up front, so success or failure, later ticks are no-ops.
-  if (hasRun && !dryRun && args.includes("--scheduled")) {
+  if (scheduled && !dryRun) {
     if (!takeScheduledSlot(state)) return;
     saveState(state);
   }
   activeRun = !dryRun;
 
-  const items = await ensureReady();
-  let targets = items
-    .map((item) => ({ ...item, ...classify(item) }))
-    .filter((item) => item.need);
-
-  if (only) {
-    // --force: ignore the flame state; a name the scan never reached is still tried via row walk / search.
-    const force = args.includes("--force");
-    const pool = force ? items.map((item) => ({ ...item, ...classify(item) })) : targets;
-    const norm = (s) => String(s || "").trim().toLowerCase();
-    const exact = pool.filter((t) => norm(t.name) === norm(only));
-    targets = exact.length > 0 ? exact : pool.filter((t) => norm(t.name).includes(norm(only)));
-    if (targets.length === 0 && force) targets = [{ name: only, avatarSrc: "" }];
-    if (targets.length === 0) {
-      console.log(`no target matching "${only}" (need gray flame or 重燃中)`);
-      return;
-    }
-  }
+  // List mode still walks the picker's 92-day window once, only to find duplicate names:
+  // titles cannot tell two same-name chats apart once one is open.
+  const { items, ambiguous, partial } = await ensureReady(!legacy);
+  if (!legacy && partial) throw new Error("duplicate-name check did not reach the end of the 92-day window");
+  const duplicates = ambiguousNames(items, ambiguous);
+  const selected = legacy ? legacyScheduleTargets(items, ambiguous) : listTargets(items, list.names, ambiguous);
+  const targets = selected.filter((t) => !only || t.name === only);
+  const skippedNames = [...duplicates].filter((name) => (legacy || list.names.has(name)) && (!only || name === only));
+  if (skippedNames.length) console.log(`同名已跳过：${skippedNames.join("、")}`);
 
   if (dryRun) {
-    if (targets.length === 0) {
-      console.log("no targets (gray flame or 重燃中)");
-      return;
-    }
     for (const t of targets) {
-      const tag = [t.gray ? "gray" : "", t.reignite ? "reignite" : ""].filter(Boolean).join("+");
-      console.log(`[${tag}] ${t.name} — ${t.preview}`);
+      if (!isSent(state, t.name)) console.log(`[待发送] ${t.name}`);
     }
+    console.log("演练结束，未发送贴纸。");
+    return;
+  }
+  require("node:assert/strict").equal(dryRun, false);
+  if (!targets.length) {
+    console.log("没有待发送会话。");
     return;
   }
 
@@ -740,6 +1034,15 @@ async function main() {
   let noFocusStreak = 0;
   let untried = [];
   for (const [idx, target] of targets.entries()) {
+    const currentList = loadList();
+    if (!legacy && !currentList) throw new Error("send list disappeared or became unreadable mid-run");
+    if (!(legacy && legacySchedule(scheduled, currentList))) {
+      if (scheduled && !currentList?.scheduled) {
+        console.log("定时已关闭，停止发送。");
+        break;
+      }
+      if (!currentList?.names.has(target.name)) continue;
+    }
     const key = keyOf(target);
     if (isSent(state, target.name)) {
       log(`skip ${target.name}: already sent today`);

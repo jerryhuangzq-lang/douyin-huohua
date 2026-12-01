@@ -9,11 +9,18 @@ description: 抖音网页版自动续火花。检测私信列表里灰色火花�
 
 Drive the user's logged-in Chrome (web Douyin) to send the built-in `续火花` sticker to every chat that needs it today.
 
-## What counts as "needs it"
+## Send list (`--pick-ui` or `--pick`)
 
-- Flame icon is gray: `img.commonStreakicon[src*="gray_normal"]`
-- Conversation text contains `重燃中` (e.g. `重燃中 1/3`)
-- Colored flame (`normal_normal.png`) and chats without a flame are skipped.
+Run `--pick-ui` to open the browser picker. The page can save the list and send mode. Two launchers (they find node under `/opt/homebrew/bin` or `/usr/local/bin`, so a bare Shortcuts PATH is fine) go in a macOS Shortcuts “Run Shell Script” action:
+
+```sh
+<repo>/scripts/pick.command   # edit the list (never sends)
+<repo>/scripts/run.command    # send to the saved list now
+```
+
+Run `--pick` in an interactive terminal. It lists recent conversations from the last 92 days, with a five-minute scan limit. Unknown date labels are kept. On the first visit, conversations with any flame or `重燃中` are checked. Later visits restore the saved list. Toggle numbered rows with input such as `3 5-7`, `a` (all), or `n` (none). Press `m` to toggle manual or scheduled sending, Enter to save, or `q` to quit without saving. If the scan times out, unvisited names stay saved.
+
+Manual is the default. `--run` sends to the saved choices and `--dry-run` previews them. LaunchAgent sends only when scheduled mode is saved. Both modes skip chats already sent to on the current Beijing day, and any name that appears on more than one chat within the 92-day window (checked by a read-only scan at the start of every run). Saved names older than the window are still walked to in the list. When the file is absent, scheduled runs use the original gray flame and `重燃中` criteria. An empty saved list sends nothing.
 
 ## Commands
 
@@ -23,17 +30,20 @@ Run these from the directory containing this `SKILL.md` (the repo root or the in
 # Self-check pure classification logic (safe, no Chrome)
 node scripts/huohua.js --self-test
 
+# Scan all chats, edit and save the send list (interactive)
+node scripts/huohua.js --pick-ui
+
+# Terminal picker
+node scripts/huohua.js --pick
+
 # List targets, send nothing
 node scripts/huohua.js --dry-run
 
 # Send now (asks no confirmation; only run when user wants messages sent)
 node scripts/huohua.js --run
 
-# Send to one chat only (exact name first, substring fallback)
+# Send to one selected chat by exact name
 node scripts/huohua.js --run --only "是啊R^ose"
-
-# Same, but send even if the flame is not gray / not 重燃中
-node scripts/huohua.js --run --only "是啊R^ose" --force
 
 # Recover from a false-negative verification: mark this run's failures as sent
 node scripts/huohua.js --mark-failed
@@ -61,8 +71,8 @@ The launchd job runs outside the sandbox and does not need Claude running.
 
 1. Reuse an existing `douyin.com/chat` Chrome tab; open `https://www.douyin.com/chat?isPopup=1` if none exists.
 2. Wait for the full-page chat (search box and conversation rows present); reload once if it does not load.
-3. Scroll the whole conversation list (it is virtualised; only ~12 rows are mounted at a time) and classify every chat by flame icon and `重燃中` text.
-4. Open each target by clicking its row in the conversation list (scan order, top to bottom; scroll down a page if not mounted, restart from the top once). The IM search is only a fallback. The row must match the name exactly. A chat counts as open only when `document.title` matches the target name (exact, else letters/digits only); otherwise nothing is sent.
+3. Read the saved list, then scan the conversation list over the 92-day window (read-only, no clicks) to find names shared by two chats; those are skipped. Without a list, scheduled runs scan the short window for gray / `重燃中` chats instead.
+4. Open each target only by walking the conversation list (top to bottom, a page at a time; at the bottom wait for lazy-loaded rows, then restart from the top once). The IM search is never used: it often hangs. A name mounted twice at once is refused. Verify `document.title` against the selected name before sending.
 5. Focus the editor, open the emoji panel (`.messageMsgInputiconAction`), and click the sticker image (`.emojiEmojiItemimgBox`) whose description is `续火花`. Clicking the outer item does nothing; never use Enter to send.
 6. Success = the sticker image click returned without error. Do not verify by flame color or message count: the flame stays gray until the other side replies, and the virtualised message list lags behind. A click counts as sent.
 7. Done chats are recorded in `~/.douyin-huohua/last-run.json` keyed by date, so re-running the same day sends nothing twice.
@@ -70,7 +80,7 @@ The launchd job runs outside the sandbox and does not need Claude running.
 
 ## Troubleshooting
 
-- `0 targets` while the list clearly shows gray flames → Douyin changed its DOM; update `config.json` selectors.
+- If a selected chat is missing, check the saved list, same-name warnings, and the page selectors in `config.json`.
 - `not authorized to send Apple events` / `-1743` → grant Automation access to `osascript` or the launcher in System Settings → Privacy & Security → Automation.
 - Not logged in → open Douyin in Chrome and log in; the skill never handles credentials.
 - Mac asleep → launchd coalesces missed intervals and fires once on wake. A scheduled run claims the Beijing day before it starts, so a failed attempt is not retried until the next day; use `--run` to force another attempt.
