@@ -20,7 +20,7 @@ Run `--pick-ui` to open the browser picker. The page can save the list and send 
 
 Run `--pick` in an interactive terminal. It lists recent conversations from the last 92 days, with a five-minute scan limit. Unknown date labels are kept. On the first visit, conversations with any flame or `重燃中` are checked. Later visits restore the saved list. Toggle numbered rows with input such as `3 5-7`, `a` (all), or `n` (none). Press `m` to toggle manual or scheduled sending, Enter to save, or `q` to quit without saving. If the scan times out, unvisited names stay saved.
 
-Manual is the default. `--run` sends to the saved choices and `--dry-run` previews them. LaunchAgent sends only when scheduled mode is saved. Both modes skip chats already sent to on the current Beijing day, and any name that appears on more than one chat within the 92-day window (checked by a read-only scan at the start of every run). Saved names older than the window are still walked to in the list. When the file is absent, scheduled runs use the original gray flame and `重燃中` criteria. An empty saved list sends nothing.
+Manual is the default. `--run` sends to the saved choices and `--dry-run` previews them. LaunchAgent sends only when scheduled mode is saved. Both modes skip chats already sent to on the current Beijing day, and any name that appears on more than one chat within the 92-day window (checked by a read-only scan before processing outstanding recipients). Saved names older than the window are still walked to in the list. When the file is absent, scheduled runs use the original gray flame and `重燃中` criteria. An empty saved list sends nothing.
 
 ## Commands
 
@@ -75,7 +75,7 @@ The launchd job runs outside the sandbox and does not need Claude running.
 4. Open each target only by walking the conversation list (top to bottom, a page at a time; at the bottom wait for lazy-loaded rows, then restart from the top once). The IM search is never used: it often hangs. A name mounted twice at once is refused. Verify `document.title` against the selected name before sending.
 5. Focus the editor, open the emoji panel (`.messageMsgInputiconAction`), and click the sticker image (`.emojiEmojiItemimgBox`) whose description is `续火花`. Clicking the outer item does nothing; never use Enter to send.
 6. Success = the sticker image click returned without error. Do not verify by flame color or message count: the flame stays gray until the other side replies, and the virtualised message list lags behind. A click counts as sent.
-7. Done chats are recorded in `~/.douyin-huohua/last-run.json` keyed by date, so re-running the same day sends nothing twice.
+7. A shared macOS lock serializes scans and sends. A busy manual command exits 75. Interrupted sticker clicks stay pending for that Beijing day and are skipped on retry. Use `--mark-sent` after confirming delivery. Done chats are recorded in `~/.douyin-huohua/last-run.json` keyed by date, so re-running the same day sends nothing twice.
 8. Results go to `~/.douyin-huohua/huohua.log` and a macOS notification; exit 1 if any chat failed, 2 on Chrome/login failure or when the run aborts because the page had no focus.
 
 ## Troubleshooting

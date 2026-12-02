@@ -9,11 +9,11 @@ on run argv
     end try
     repeat with w in windows
       repeat with t in tabs of w
+        set tabURL to ""
         try
-          if (URL of t as text) contains needle then
-            return execute t javascript js
-          end if
+          set tabURL to URL of t as text
         end try
+        if tabURL contains needle then return execute t javascript js
       end repeat
     end repeat
   end tell

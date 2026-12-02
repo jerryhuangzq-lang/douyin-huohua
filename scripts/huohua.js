@@ -15,23 +15,39 @@ const STATE_FILE = path.join(STATE_DIR, "last-run.json");
 const LOG_FILE = path.join(STATE_DIR, "huohua.log");
 const AS_SCRIPT = path.join(__dirname, "chrome-js.applescript");
 
-// Module-level so the fatal handler can record the failure after a throw.
-let activeState = null;
-let activeRun = false;
-
-// One-time copy of the pre-0.2 in-package state; afterwards only STATE_DIR is used.
+// Migrate the send ledger before allowing a new run to claim any chats.
 function migrateLegacyState() {
+  const legacy = path.join(LEGACY_STATE_DIR, "last-run.json");
+  if (legacy === STATE_FILE || fs.existsSync(STATE_FILE)) return;
+  let state;
   try {
-    if (path.resolve(LEGACY_STATE_DIR) === STATE_DIR) return;
-    if (fs.existsSync(STATE_FILE) || !fs.existsSync(path.join(LEGACY_STATE_DIR, "last-run.json"))) return;
-    fs.mkdirSync(STATE_DIR, { recursive: true });
-    for (const name of ["last-run.json", "huohua.log"]) {
-      const src = path.join(LEGACY_STATE_DIR, name);
-      if (fs.existsSync(src)) fs.copyFileSync(src, path.join(STATE_DIR, name));
+    state = readState(legacy);
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+  saveState(state);
+  try {
+    fs.copyFileSync(path.join(LEGACY_STATE_DIR, "huohua.log"), LOG_FILE, fs.constants.COPYFILE_EXCL);
+  } catch (error) {
+    if (!["ENOENT", "EEXIST"].includes(error.code)) log(`legacy log migration: ${error.message}`);
+  }
+}
+
+// macOS lockf locks the inherited descriptor. The kernel releases it even on SIGKILL.
+async function withRunLock(work) {
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  const fd = fs.openSync(path.join(STATE_DIR, "run.lock"), "a", 0o600);
+  try {
+    try {
+      execFileSync("/usr/bin/lockf", ["-s", "-t", "0", "3"], { stdio: ["ignore", "ignore", "inherit", fd] });
+    } catch (error) {
+      if (error.status !== 75) throw error;
+      throw Object.assign(new Error("Another streak operation is in progress"), { code: "BUSY" });
     }
-    log(`migrated state from ${LEGACY_STATE_DIR}`);
-  } catch (_) {
-    // Best-effort: a failed copy just means a fresh day, never a crash.
+    return await work();
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
@@ -74,10 +90,9 @@ function keyOf(item) {
   return `${item.name}|${item.avatarSrc}`;
 }
 
-function isSent(state, name) {
-  const n = String(name).trim();
+function sentNames(state) {
   // Keys are "name|avatar"; names may contain "|" themselves, so split at the last one.
-  return Object.keys(state.sent).some((k) => k.slice(0, k.lastIndexOf("|")).trim() === n);
+  return new Set(Object.keys(state.sent).map(k => k.slice(0, k.lastIndexOf("|")).trim()));
 }
 
 // Douyin streak days reset on Beijing time, not on the laptop's timezone.
@@ -94,19 +109,52 @@ function today() {
   return dayKey();
 }
 
-function loadState() {
+function readState(file) {
+  const raw = fs.readFileSync(file, "utf8");
+  let state;
   try {
-    const state = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
-    if (state.date === today() && state.sent && typeof state.sent === "object") return state;
-  } catch (_) {
-    // Missing or corrupt state starts a fresh day.
+    state = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`Invalid send history in ${file}: ${error.message}`);
   }
-  return { date: today(), sent: {} };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(state?.date) ||
+      !state.sent || typeof state.sent !== "object" || Array.isArray(state.sent) ||
+      (state.pending !== undefined && (!Array.isArray(state.pending) || state.pending.some(n => typeof n !== "string")))) {
+    throw new Error(`Invalid send history in ${file}; restore it before retrying`);
+  }
+  return state;
+}
+
+function loadState() {
+  const date = today();
+  try {
+    const state = readState(STATE_FILE);
+    if (state.date === date) return state;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  return { date, sent: {} };
+}
+
+function writeJson(file, data) {
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  const pending = file + "." + process.pid;
+  try {
+    fs.writeFileSync(pending, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+    fs.renameSync(pending, file);
+  } finally {
+    fs.rmSync(pending, { force: true });
+  }
 }
 
 function saveState(state) {
-  fs.mkdirSync(STATE_DIR, { recursive: true });
-  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2) + "\n");
+  writeJson(STATE_FILE, state);
+}
+
+function clearPending(state, name) {
+  if (!state.pending) return;
+  state.pending = state.pending.filter(n => n !== name);
+  if (!state.pending.length) delete state.pending;
 }
 
 // Strict once per Beijing day: the slot is claimed before the run starts, so a
@@ -135,6 +183,7 @@ function jsSetSearch(text) {
   return `(function(){
     const inp=[...document.querySelectorAll('input')].find(i=>i.placeholder==='搜索');
     if(!inp)return 'NO_SEARCH';
+    if(inp.value===${JSON.stringify(text)})return 'UNCHANGED';
     const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
     setter.call(inp,${JSON.stringify(text)});
     inp.dispatchEvent(new Event('input',{bubbles:true}));
@@ -180,7 +229,7 @@ function withinPickWindow(age, cutoff = PICK_DAYS) {
 
 // The picker scans farther than a send run.
 function jsStartScan(full = false) {
-  return `(function(){${clickHelper}
+  return `(function(){
     const S=${JSON.stringify(S)};
     const first=document.querySelector(S.conversationItem);
     if(!first)return 'NO_ITEMS';
@@ -241,7 +290,6 @@ function jsStartScan(full = false) {
         const cur=sig();
         if(cur===prev)same++;else{same=0;prev=cur;}
       }
-      collect();
     };
     const allOld=()=>{
       const its=[...document.querySelectorAll(S.conversationItem)];
@@ -283,9 +331,9 @@ function jsStartScan(full = false) {
 }
 
 async function scanAll(full = false) {
-  await ensureFocus(); // a background tab throttles the in-page scan timers
   await returnToList();
-  runJs(jsStartScan(full));
+  const started = runJs(jsStartScan(full));
+  if (started !== "STARTED") throw new Error(`Could not scan conversation list: ${started}`);
   const done = await waitFor(
     `(function(){return window.__huohuaScan&&window.__huohuaScan.done?'YES':'NO'})()`,
     (v) => v === "YES",
@@ -295,7 +343,7 @@ async function scanAll(full = false) {
   if (!done) throw new Error("conversation list scan timed out");
   const raw = runJs(`(function(){const scan=window.__huohuaScan;return JSON.stringify({items:Object.values(scan.items),partial:scan.partial,ambiguous:Object.keys(scan.ambiguous)})})()`);
   const scan = JSON.parse(raw);
-  runJs(`(function(){const S=${JSON.stringify(S)};const it=document.querySelector(S.conversationItem);let a=it;while(a&&a!==document.body){if(a.scrollHeight>a.clientHeight+20)break;a=a.parentElement}if(a)a.scrollTop=0;return 'OK'})()`);
+  runJs(SCROLL_LIST_TOP);
   return scan;
 }
 
@@ -308,7 +356,6 @@ async function ensureReady(full = false) {
   }
   if (!probe || probe.includes("__NO_TAB__") || probe.includes("__NO_WINDOW__")) {
     execFileSync("open", ["-a", "Google Chrome", CFG.url]);
-    await sleep(5000);
   }
 
   // The full-page chat (CFG.url) has no drawer to open: it is ready once its search box exists.
@@ -356,10 +403,7 @@ function loadList() {
 }
 
 function saveList(names, scheduled) {
-  fs.mkdirSync(STATE_DIR, { recursive: true });
-  const pending = LIST_FILE + "." + process.pid;
-  fs.writeFileSync(pending, JSON.stringify({ updated: new Date().toISOString(), names: [...names], scheduled }, null, 2) + "\n", { mode: 0o600 });
-  fs.renameSync(pending, LIST_FILE);
+  writeJson(LIST_FILE, { updated: new Date().toISOString(), names: [...names], scheduled });
 }
 
 function ambiguousNames(items, ambiguous = []) {
@@ -407,13 +451,11 @@ function flameLabel(item) {
 
 async function pick() {
   if (!process.stdin.isTTY) throw new Error("The picker requires an interactive terminal");
-  const { items, partial, ambiguous } = await ensureReady(true);
+  const scan = await withRunLock(() => ensureReady(true));
+  const { rows, partial, preserved, scheduled: initialMode } = pickerModel(scan, loadList());
   if (partial) console.log("扫描达到 5 分钟上限。未扫到的选择会保留。");
-  const preferences = loadList();
-  const saved = preferences?.names;
-  let scheduled = preferences?.scheduled ?? false;
-  const duplicates = ambiguousNames(items, ambiguous);
-  const picked = items.map((it) => !duplicates.has(it.name) && defaultPicked(it, saved));
+  let scheduled = initialMode;
+  const picked = rows.map(row => row.checked);
   const rl = require("readline").createInterface({ input: process.stdin, output: process.stdout });
   const ask = (q) => new Promise((resolve) => {
     const closed = () => resolve(null);
@@ -426,12 +468,12 @@ async function pick() {
   try {
     for (;;) {
       console.log("");
-      items.forEach((it, i) => {
-        const dup = duplicates.has(it.name) ? "  ⚠ 同名，已跳过" : "";
-        const unknownDate = it.age === null ? "，日期未知" : "";
-        console.log(`${String(i + 1).padStart(3)}. [${picked[i] ? "x" : " "}] ${it.name}  (${flameLabel(it)}${unknownDate})${dup}`);
+      rows.forEach((it, i) => {
+        const dup = it.disabled ? "  ⚠ 同名，已跳过" : "";
+        const unknownDate = it.unknownDate ? "，日期未知" : "";
+        console.log(`${String(i + 1).padStart(3)}. [${picked[i] ? "x" : " "}] ${it.name}  (${it.flame}${unknownDate})${dup}`);
       });
-      console.log(`\n已勾选 ${picked.filter(Boolean).length}/${items.length} · 发送模式：${scheduled ? "定时" : "手动"}`);
+      console.log(`\n已勾选 ${picked.filter(Boolean).length}/${rows.length} · 发送模式：${scheduled ? "定时" : "手动"}`);
       const ans = await ask("编号切换，a 全选，n 全不选，m 切换发送模式，回车保存，q 放弃: ");
       if (ans === null || ans === "q") {
         console.log("未保存");
@@ -443,16 +485,14 @@ async function pick() {
         continue;
       }
       if (!applyPickInput(picked, ans)) console.log("看不懂这个输入，再来一次");
-      items.forEach(({ name }, i) => {
-        if (duplicates.has(name)) picked[i] = false;
+      rows.forEach(({ disabled }, i) => {
+        if (disabled) picked[i] = false;
       });
     }
   } finally {
     rl.close();
   }
-  const names = new Set(items.filter((_, i) => picked[i]).map((it) => it.name));
-  const seen = new Set(items.map((it) => it.name));
-  if (saved && partial) for (const name of saved) if (!seen.has(name) && !duplicates.has(name)) names.add(name);
+  const names = new Set([...rows.filter((_, i) => picked[i]).map(row => row.name), ...preserved]);
   saveList(names, scheduled);
   console.log(`已保存 ${names.size} 个会话，发送模式：${scheduled ? "定时" : "手动"}`);
 }
@@ -539,7 +579,8 @@ async function pickUi() {
       resetIdle();
       if (pageRequest) return reply(200, page, true);
       if (scanRequest) {
-        scan ??= ensureReady(true).then((result) => {
+        scan ??= withRunLock(async () => {
+          const result = await ensureReady(true);
           const model = pickerModel(result, loadList());
           if (server.listening) {
             try { execFileSync("osascript", ["-e", FRONT_TAB_AS, url]); } catch (_) {}
@@ -743,21 +784,18 @@ async function returnToList() {
   const clickOne = (selector) =>
     `(function(){${clickHelper}const e=document.querySelector(${JSON.stringify(selector)});if(e)click(e);return e?'CLICKED':'NONE'})()`;
   try {
-    runJs(clickOne('[data-stack-layer="chat"] .StackLayoutStackTitleBarbackBtn'));
-    await sleep(500);
-    runJs(clickOne(".searchSearchInputsearch_cancel"));
-    await sleep(300);
-    runJs(jsSetSearch(""));
+    if (runJs(clickOne('[data-stack-layer="chat"] .StackLayoutStackTitleBarbackBtn')) === "CLICKED") await sleep(500);
+    if (runJs(clickOne(".searchSearchInputsearch_cancel")) === "CLICKED") await sleep(300);
+    if (runJs(jsSetSearch("")) === "OK") await sleep(500);
   } catch (_) {
-    // Next openChat sets the search text again; a failed reset is not fatal.
+    // A subsequent scan or row click checks that the list is present.
   }
-  await sleep(500);
 }
 
-async function sendTo(target) {
+async function sendTo(target, state) {
   let result;
   try {
-    result = await sendToInner(target);
+    result = await sendToInner(target, state);
     return result;
   } finally {
     // A row-opened chat leaves the list in place; only the search path needs cleanup.
@@ -765,7 +803,7 @@ async function sendTo(target) {
   }
 }
 
-async function sendToInner(target) {
+async function sendToInner(target, state) {
   const opened = await openChat(target);
   if (!opened.ok) return { ok: false, reason: `open chat: ${opened.reason}`, noFocus: opened.noFocus };
   const via = opened.via;
@@ -778,7 +816,7 @@ async function sendToInner(target) {
   );
   if (!editorReady) return { ok: false, reason: "chat editor did not appear" };
 
-  runJs(`(function(){${clickHelper}
+  const openedPanel = runJs(`(function(){${clickHelper}
     const S=${JSON.stringify(S)};
     const ce=document.querySelector(S.editor);
     if(ce)ce.focus();
@@ -790,6 +828,7 @@ async function sendToInner(target) {
     return 'OK';
   })()`);
 
+  if (openedPanel !== "OK") return { ok: false, reason: `emoji button: ${openedPanel}` };
   const panel = await waitFor(
     `(function(){return document.querySelector(${JSON.stringify(S.emojiPanel)})?'YES':'NO'})()`,
     (v) => v === "YES",
@@ -798,9 +837,10 @@ async function sendToInner(target) {
   );
   if (!panel) return { ok: false, reason: "emoji panel did not open" };
 
-  const title = runJs("(function(){return document.title})()");
-  if (!titleMatches(title, target.name)) return { ok: false, reason: `chat changed before send (title: ${JSON.stringify(title)})` };
-
+  if (state.date !== today()) throw Object.assign(new Error("Beijing date changed; start a new run"), { code: "DAY_CHANGED" });
+  // A crash after the click cannot be distinguished from a delivered sticker.
+  (state.pending ??= []).push(target.name);
+  saveState(state);
   const emojiClick = runJs(`(function(){
     const S=${JSON.stringify(S)};
     if(document.title.trim()!==${JSON.stringify(target.name.trim())})return 'CHAT_CHANGED';
@@ -816,11 +856,16 @@ async function sendToInner(target) {
     imgBox.click();
     return 'CLICKED';
   })()`);
-  if (emojiClick !== "CLICKED") return { ok: false, reason: `emoji item: ${emojiClick}` };
+  if (emojiClick !== "CLICKED") {
+    if (["CHAT_CHANGED", "NO_ITEM", "NO_IMAGE"].includes(emojiClick)) {
+      clearPending(state, target.name);
+      saveState(state);
+    }
+    return { ok: false, reason: `emoji item: ${emojiClick}` };
+  }
 
   // Clicking the sticker image is the send action itself. Do not verify by
   // counting message nodes: the chat list is virtualised and lags behind.
-  await sleep(800);
   return { ok: true, via };
 }
 
@@ -863,10 +908,11 @@ function selfTest() {
     }
   }
   const st = { sent: { "catbb|u": 1, "Alex Bob|u": 2, "A|B|https://x/a.png": 3, "marked|": 4 } };
-  if (!isSent(st, "catbb")) throw new Error("self-test failed: exact name not matched");
-  if (isSent(st, "Alex")) throw new Error("self-test failed: prefix of another sent name matched");
-  if (!isSent(st, "A|B") || isSent(st, "A")) throw new Error("self-test failed: name containing |");
-  if (!isSent(st, "marked")) throw new Error("self-test failed: --mark-sent key not matched");
+  const sent = sentNames(st);
+  if (!sent.has("catbb")) throw new Error("self-test failed: exact name not matched");
+  if (sent.has("Alex")) throw new Error("self-test failed: prefix of another sent name matched");
+  if (!sent.has("A|B") || sent.has("A")) throw new Error("self-test failed: name containing |");
+  if (!sent.has("marked")) throw new Error("self-test failed: --mark-sent key not matched");
   if (dayKey(new Date("2026-10-17T15:59:00Z")) !== "2026-10-17") throw new Error("self-test failed: Beijing day boundary (before midnight)");
   if (dayKey(new Date("2026-10-17T16:00:00Z")) !== "2026-10-18") throw new Error("self-test failed: Beijing day boundary (midnight)");
   const now = new Date(2026, 9, 19, 12, 0); // Monday
@@ -941,9 +987,17 @@ async function main() {
     await pick();
     return;
   }
-  if (!args.includes("--dry-run") && ["--mark-failed", "--mark-sent", "--run"].some((flag) => args.includes(flag))) {
-    migrateLegacyState();
+  const marking = args.includes("--mark-failed") || args.includes("--mark-sent");
+  if (marking && args.includes("--dry-run")) throw new Error("--dry-run cannot mark chats as sent");
+  if (marking || args.includes("--run") || args.includes("--dry-run")) {
+    return withRunLock(() => run(args));
   }
+  console.error("usage: huohua.js --pick-ui | --pick | --dry-run | --run | --self-test | --version | --mark-sent NAME... | --mark-failed [--only NAME]");
+  process.exitCode = 64;
+}
+
+async function run(args) {
+  if (!args.includes("--dry-run")) migrateLegacyState();
 
   if (args.includes("--mark-failed")) {
     const state = loadState();
@@ -960,7 +1014,10 @@ async function main() {
       const m = line.match(/\] fail (.*): /);
       if (m) names.add(m[1]);
     }
-    for (const name of names) state.sent[`${name}|`] = new Date().toISOString();
+    for (const name of names) {
+      state.sent[`${name}|`] = new Date().toISOString();
+      clearPending(state, name);
+    }
     saveState(state);
     console.log(`marked ${names.size} failed-verification chats as sent today`);
     return;
@@ -971,20 +1028,16 @@ async function main() {
       .slice(args.indexOf("--mark-sent") + 1)
       .filter((a) => !a.startsWith("--"));
     const state = loadState();
-    for (const name of names) state.sent[`${name}|`] = new Date().toISOString();
+    for (const name of names) {
+      state.sent[`${name}|`] = new Date().toISOString();
+      clearPending(state, name);
+    }
     saveState(state);
     console.log(`marked ${names.length} as sent today`);
     return;
   }
 
   const dryRun = args.includes("--dry-run");
-  const hasRun = args.includes("--run");
-  if (!dryRun && !hasRun) {
-    console.log("usage: huohua.js --pick-ui | --pick | --dry-run | --run | --self-test | --version | --mark-sent NAME... | --mark-failed [--only NAME]");
-    process.exitCode = 64;
-    return;
-  }
-
   const onlyIdx = args.indexOf("--only");
   const onlyArg = args.find((a) => a.startsWith("--only="));
   const only = onlyIdx >= 0 ? args[onlyIdx + 1] : onlyArg?.slice("--only=".length);
@@ -999,12 +1052,40 @@ async function main() {
   }
 
   const state = loadState();
-  activeState = state;
   if (scheduled && !dryRun) {
     if (!takeScheduledSlot(state)) return;
     saveState(state);
   }
-  activeRun = !dryRun;
+  try {
+    await processTargets({ state, scheduled, list, legacy, only, dryRun });
+  } catch (error) {
+    if (!dryRun) {
+      state.failedAt = new Date().toISOString();
+      saveState(state);
+    }
+    throw error;
+  }
+}
+
+async function processTargets({ state, scheduled, list, legacy, only, dryRun }) {
+  const alreadySent = sentNames(state);
+  const requested = list && [...list.names].filter(name => !only || name === only);
+  const pending = (state.pending || []).filter(name => (!only || name === only) && (legacy || list.names.has(name)));
+  if (pending.length) {
+    console.log(`上次发送结果待核实，今天跳过：${pending.join("、")}`);
+    if (!dryRun) process.exitCode = 1;
+  }
+  if (requested && requested.every(name => alreadySent.has(name) || pending.includes(name))) {
+    if (!requested.length) console.log("没有待发送会话。");
+    else if (dryRun) console.log("演练结束，未发送贴纸。");
+    else if (!pending.length) {
+      console.log(`今天已发过，跳过 ${requested.length} 个会话。`);
+      state.done = true;
+      delete state.failedAt;
+      saveState(state);
+    }
+    return;
+  }
 
   // List mode still walks the picker's 92-day window once, only to find duplicate names:
   // titles cannot tell two same-name chats apart once one is open.
@@ -1012,18 +1093,17 @@ async function main() {
   if (!legacy && partial) throw new Error("duplicate-name check did not reach the end of the 92-day window");
   const duplicates = ambiguousNames(items, ambiguous);
   const selected = legacy ? legacyScheduleTargets(items, ambiguous) : listTargets(items, list.names, ambiguous);
-  const targets = selected.filter((t) => !only || t.name === only);
+  const targets = selected.filter(t => (!only || t.name === only) && !pending.includes(t.name));
   const skippedNames = [...duplicates].filter((name) => (legacy || list.names.has(name)) && (!only || name === only));
   if (skippedNames.length) console.log(`同名已跳过：${skippedNames.join("、")}`);
 
   if (dryRun) {
     for (const t of targets) {
-      if (!isSent(state, t.name)) console.log(`[待发送] ${t.name}`);
+      if (!alreadySent.has(t.name)) console.log(`[待发送] ${t.name}`);
     }
     console.log("演练结束，未发送贴纸。");
     return;
   }
-  require("node:assert/strict").equal(dryRun, false);
   if (!targets.length) {
     console.log("没有待发送会话。");
     return;
@@ -1044,30 +1124,33 @@ async function main() {
       if (!currentList?.names.has(target.name)) continue;
     }
     const key = keyOf(target);
-    if (isSent(state, target.name)) {
+    if (alreadySent.has(target.name)) {
       log(`skip ${target.name}: already sent today`);
       results.push({ name: target.name, ok: true, skipped: true });
       continue;
     }
+    let result;
     try {
-      const result = await sendTo(target);
-      if (result.ok) {
-        state.sent[key] = new Date().toISOString();
-        saveState(state);
-        log(`ok ${target.name}`);
-        results.push({ name: target.name, ok: true });
-      } else {
-        log(`fail ${target.name}: ${result.reason}`);
-        results.push({ name: target.name, ok: false, reason: result.reason });
-      }
-      noFocusStreak = !result.ok && result.noFocus ? noFocusStreak + 1 : 0;
-    } catch (err) {
-      log(`fail ${target.name}: ${err.message}`);
-      results.push({ name: target.name, ok: false, reason: err.message });
-      noFocusStreak = 0;
+      result = await sendTo(target, state);
+    } catch (error) {
+      // Once a click is reserved, abort on an unknown outcome or storage failure.
+      if (error.code === "DAY_CHANGED" || state.pending?.includes(target.name)) throw error;
+      result = { ok: false, reason: error.message };
     }
+    if (result.ok) {
+      clearPending(state, target.name);
+      alreadySent.add(target.name);
+      state.sent[key] = new Date().toISOString();
+      saveState(state);
+      log(`ok ${target.name}`);
+      results.push({ name: target.name, ok: true });
+    } else {
+      log(`fail ${target.name}: ${result.reason}`);
+      results.push({ name: target.name, ok: false, reason: result.reason });
+    }
+    noFocusStreak = !result.ok && result.noFocus ? noFocusStreak + 1 : 0;
     if (noFocusStreak >= NO_FOCUS_LIMIT) {
-      untried = targets.slice(idx + 1).filter((t) => !isSent(state, t.name));
+      untried = targets.slice(idx + 1).filter((t) => !alreadySent.has(t.name));
       log(`abort: ${NO_FOCUS_LIMIT} targets in a row failed with no page focus; ${untried.length} not tried`);
       break;
     }
@@ -1082,7 +1165,7 @@ async function main() {
   const failed = results.filter((r) => !r.ok);
 
   const aborted = untried.length > 0 || noFocusStreak >= NO_FOCUS_LIMIT;
-  if (failed.length === 0 && !aborted) {
+  if (failed.length === 0 && !aborted && !pending.length) {
     state.done = true;
     delete state.failedAt;
   } else {
@@ -1105,9 +1188,12 @@ async function main() {
 }
 
 main().catch((err) => {
-  if (activeRun && activeState) {
-    activeState.failedAt = new Date().toISOString();
-    saveState(activeState);
+  if (err.code === "BUSY") {
+    if (!process.argv.includes("--scheduled")) {
+      console.error(err.message);
+      process.exitCode = 75;
+    }
+    return;
   }
   log(`fatal: ${err.message}`);
   notify(`续火花失败: ${err.message}`);

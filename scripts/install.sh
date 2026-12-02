@@ -58,5 +58,5 @@ EOF
 
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
-echo "Installed $LABEL (checks every 10 min while awake; one successful run per day)"
+echo "Installed $LABEL (checks every 10 min while awake; at most one scheduled attempt per Beijing day)"
 echo "Run now: launchctl kickstart -k gui/$(id -u)/$LABEL"

@@ -1,0 +1,110 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const cp = require("node:child_process");
+
+// The CLI runs in a child process with this file preloaded. Only lockf is real.
+if (require.main !== module) {
+  const exec = cp.execFileSync;
+  const dir = process.env.HUOHUA_HOME;
+  cp.execFileSync = (cmd, args, options) => {
+    if (cmd === "/usr/bin/lockf") return exec(cmd, args, options);
+    if (cmd !== "osascript") throw new Error("Unexpected external command: " + cmd);
+    if (args[0] === "-e") return "";
+    fs.appendFileSync(path.join(dir, "browser"), "probe\n");
+    const js = args[2];
+    if (js.includes("location.href")) return "https://www.douyin.com/chat";
+    if (js.includes("imgBox.click()")) {
+      fs.appendFileSync(path.join(dir, "clicks"), "click\n");
+      if (process.env.STOP_AT_CLICK) process.exit(9);
+      return "CLICKED";
+    }
+    if (js.includes("return 'STARTED'")) return process.env.SCAN_REFUSED ? "NO_ITEMS" : "STARTED";
+    if (js.includes("Object.values(scan.items)")) return JSON.stringify({
+      items: [{ name: "Sample", avatarSrc: "", text: "", iconSrc: "" }],
+      partial: false, ambiguous: process.env.DUPLICATE ? ["Sample"] : [],
+    });
+    if (js.includes("matches.length!==1")) return "CLICKED";
+    if (js.includes("[document.title,")) return '["Sample",true]';
+    if (js.includes("return document.title")) return "Sample";
+    if (js.includes("document.hasFocus()")) return "Y";
+    if (js.includes("?'YES':'NO'")) return "YES";
+    return "OK";
+  };
+  if (process.env.INTERRUPT_WRITE) {
+    const write = fs.writeFileSync;
+    fs.writeFileSync = (file, data, ...args) => {
+      if (typeof data === "string" && data.includes('"New|"')) {
+        write(file, data.slice(0, 3), ...args);
+        process.exit(9);
+      }
+      return write(file, data, ...args);
+    };
+  }
+} else {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "huohua-test-"));
+  const app = path.join(dir, "app");
+  const script = path.join(app, "scripts/huohua.js");
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.copyFileSync(path.resolve(__dirname, "../scripts/huohua.js"), script);
+  fs.copyFileSync(path.resolve(__dirname, "../config.json"), path.join(app, "config.json"));
+  const state = path.join(dir, "last-run.json");
+  const browser = path.join(dir, "browser");
+  const clicks = path.join(dir, "clicks");
+  function run(args, env = {}) {
+    const result = cp.spawnSync(process.execPath, ["-r", __filename, script, ...args], {
+      encoding: "utf8", timeout: 15000, env: { ...process.env, HUOHUA_HOME: dir, ...env },
+    });
+    if (result.error) throw result.error;
+    return result;
+  }
+  function status(args, expected, env) {
+    const result = run(args, env);
+    assert.equal(result.status, expected, [args, result.stdout, result.stderr].join("\n"));
+  }
+  try {
+    fs.writeFileSync(state, "{broken");
+    status(["--mark-sent", "Sample"], 2);
+    assert.equal(fs.readFileSync(state, "utf8"), "{broken");
+    fs.unlinkSync(state);
+    status(["--mark-sent", "Old"], 0);
+    const before = fs.readFileSync(state, "utf8");
+    status(["--mark-sent", "New"], 9, { INTERRUPT_WRITE: "1" });
+    assert.equal(fs.readFileSync(state, "utf8"), before);
+
+    fs.writeFileSync(path.join(dir, "list.json"), JSON.stringify({ names: ["Sample"], scheduled: true }));
+    const fd = fs.openSync(path.join(dir, "run.lock"), "a");
+    try {
+      cp.execFileSync("/usr/bin/lockf", ["-t", "0", "3"], { stdio: ["ignore", "ignore", "ignore", fd] });
+      status(["--run", "--scheduled"], 0);
+      status(["--run"], 75);
+      status(["--mark-sent", "Sample"], 75);
+      assert.equal(fs.readFileSync(state, "utf8"), before);
+      assert.equal(fs.existsSync(browser), false);
+    } finally { fs.closeSync(fd); }
+
+    status(["--dry-run"], 2, { SCAN_REFUSED: "1" });
+    status(["--dry-run"], 0);
+    assert.equal(fs.readFileSync(state, "utf8"), before);
+    status(["--run"], 0, { DUPLICATE: "1" });
+    assert.equal(fs.existsSync(clicks), false);
+    status(["--run"], 9, { STOP_AT_CLICK: "1" });
+    const probes = fs.statSync(browser).size;
+    const retry = run(["--run"]);
+    assert.match(retry.stdout + retry.stderr, /待核实|uncertain/i);
+    assert.equal(fs.statSync(browser).size, probes);
+    assert.equal(fs.readFileSync(clicks, "utf8"), "click\n");
+
+    status(["--mark-sent", "Sample"], 0);
+    status(["--run"], 0);
+    assert.equal(fs.statSync(browser).size, probes);
+    fs.writeFileSync(state, JSON.stringify({ date: "2020-01-01", sent: {} }));
+    status(["--run"], 0);
+    assert.equal(fs.readFileSync(clicks, "utf8"), "click\nclick\n");
+    assert.ok(JSON.parse(fs.readFileSync(state)).sent["Sample|"]);
+    console.log("passed: corrupt state, interrupted write, overlapping runs, duplicate names, interrupted click, same-day retry and day rollover");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
