@@ -22,6 +22,8 @@
     .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
     .details { font-size: .87rem; text-align: end; }
     #save { font-weight: 700; margin-inline-start: auto; }
+    .savebar { position: sticky; top: 0; z-index: 1; margin: 0 -1rem; padding: .6rem 1rem;
+      background: Canvas; border-bottom: 1px solid color-mix(in srgb, GrayText 40%, transparent); }
   </style>
 </head>
 <body>
@@ -29,6 +31,10 @@
   <h1>续火花名单</h1>
   <p id="status" role="status">扫描中…</p>
   <form id="picker" hidden>
+    <div class="bar savebar">
+      <output id="count" aria-live="polite"></output>
+      <button type="submit" id="save">保存</button>
+    </div>
     <div class="bar">
       <label class="search">搜索会话 <input id="search" type="search" autocomplete="off"></label>
       <button type="button" id="select-all">全选</button>
@@ -41,10 +47,6 @@
     </fieldset>
     <ul id="rows" aria-label="会话名单"></ul>
     <p id="empty" hidden>没有匹配的会话。</p>
-    <div class="bar">
-      <output id="count" aria-live="polite"></output>
-      <button type="submit" id="save">保存</button>
-    </div>
   </form>
 </main>
 <script nonce="__PICKER_NONCE__">
@@ -134,6 +136,8 @@
       status.textContent = `已保存 ${count} 人`;
     } catch (_) {
       status.textContent = "保存失败。请再试一次。";
+      // #status scrolls out of view in a long list; the sticky bar is where the user is looking.
+      count.textContent = "保存失败，请再试一次";
       save.disabled = false;
     }
   });
