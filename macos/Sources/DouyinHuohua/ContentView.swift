@@ -137,7 +137,7 @@ struct ContentView: View {
     private var streakControls: some View {
         actionRow(
             "立即续火花", icon: "paperplane.fill",
-            subtitle: model.friendCount == 0 ? "还没选好友" : "将发送给 \(model.friendCount) 位好友"
+            subtitle: model.friendCount == 0 ? "还没选好友" : "名单中有 \(model.friendCount) 人"
         ) {
             Button("发送") { Task { await model.runNow() } }
                 .buttonStyle(.borderedProminent)
@@ -153,13 +153,15 @@ struct ContentView: View {
 
         if let result = model.lastResult {
             HStack(spacing: 8) {
-                Text("已发送 \(result.sent) · 跳过 \(result.skipped) · 失败 \(result.failed)")
+                Text(model.lastRunMessage ?? "已发送 \(result.sent) · 跳过 \(result.skipped) · 失败 \(result.failed)")
                     .foregroundStyle(result.failed > 0 ? Color.red : Color.secondary)
                 Spacer(minLength: 0)
                 Text(resultTime(result.date))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+        } else if let message = model.lastRunMessage {
+            Text(message).foregroundStyle(.secondary)
         }
     }
 
@@ -179,6 +181,10 @@ struct ContentView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
+        }
+        if model.scheduleMissingList {
+            Text("名单缺失或为空，已暂停定时发送")
+                .foregroundStyle(.orange)
         }
         if model.scheduleNeedsListMode {
             VStack(alignment: .leading, spacing: 6) {

@@ -23,10 +23,13 @@ if (require.main !== module) {
       return "CLICKED";
     }
     if (js.includes("return 'STARTED'")) return process.env.SCAN_REFUSED ? "NO_ITEMS" : "STARTED";
-    if (js.includes("Object.values(scan.items)")) return JSON.stringify({
-      items: [{ name: "Sample", avatarSrc: "", text: "", iconSrc: "" }],
-      partial: false, ambiguous: process.env.DUPLICATE ? ["Sample"] : [],
-    });
+    if (js.includes("Object.values(scan.items)")) {
+      if (process.env.REMOVE_LIST_DURING_SCAN) fs.unlinkSync(path.join(dir, "list.json"));
+      return JSON.stringify({
+        items: [{ name: "Sample", avatarSrc: "", text: "", iconSrc: "" }],
+        partial: false, ambiguous: process.env.DUPLICATE ? ["Sample"] : [],
+      });
+    }
     if (js.includes("matches.length!==1")) return "CLICKED";
     if (js.includes("[document.title,")) return '["Sample",true]';
     if (js.includes("return document.title")) return "Sample";
@@ -74,6 +77,16 @@ if (require.main !== module) {
     status(["--mark-sent", "New"], 9, { INTERRUPT_WRITE: "1" });
     assert.equal(fs.readFileSync(state, "utf8"), before);
 
+    const list = path.join(dir, "list.json");
+    const appScheduled = ["--run", "--scheduled", "--require-list"];
+    for (const saved of [undefined, { names: [], scheduled: true }, { names: ["Sample"], scheduled: false }]) {
+      if (saved) fs.writeFileSync(list, JSON.stringify(saved));
+      const paused = run(appScheduled);
+      assert.equal(paused.status, 0);
+      assert.match(paused.stdout, /定时发送已暂停/);
+      assert.equal(fs.existsSync(browser), false);
+      assert.equal(fs.readFileSync(state, "utf8"), before);
+    }
     fs.writeFileSync(path.join(dir, "list.json"), JSON.stringify({ names: ["Sample"], scheduled: true }));
     const fd = fs.openSync(path.join(dir, "run.lock"), "a");
     try {
@@ -98,12 +111,18 @@ if (require.main !== module) {
     assert.equal(fs.readFileSync(clicks, "utf8"), "click\n");
 
     status(["--mark-sent", "Sample"], 0);
-    status(["--run"], 0);
+    const skipped = run(["--run"]);
+    assert.equal(skipped.status, 0);
+    assert.match(skipped.stdout, /sent 0, skipped 1, failed 0/);
     assert.equal(fs.statSync(browser).size, probes);
     fs.writeFileSync(state, JSON.stringify({ date: "2020-01-01", sent: {} }));
     status(["--run"], 0);
     assert.equal(fs.readFileSync(clicks, "utf8"), "click\nclick\n");
     assert.ok(JSON.parse(fs.readFileSync(state)).sent["Sample|"]);
-    console.log("passed: corrupt state, interrupted write, overlapping runs, duplicate names, interrupted click, same-day retry and day rollover");
+    fs.writeFileSync(state, JSON.stringify({ date: "2020-01-01", sent: {} }));
+    status(appScheduled, 2, { REMOVE_LIST_DURING_SCAN: "1" });
+    assert.equal(fs.existsSync(list), false);
+    assert.equal(fs.readFileSync(clicks, "utf8"), "click\nclick\n");
+    console.log("passed: App schedule guards, skipped-run summary, corrupt state, interrupted write, overlapping runs, duplicate names, interrupted click, same-day retry and day rollover");
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }

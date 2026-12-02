@@ -173,7 +173,20 @@ function pickerSelection(payload, { rows, preserved }) {
   return new Set([...payload.names, ...preserved]);
 }
 
-async function pickUi() {
+function pickerScanError(error, stage) {
+  const details = `${error.message}
+${error.stderr || ""}`;
+  if (error.code === "BUSY") return "另一个续火花任务正在运行，请稍后重试。";
+  if (/-1743|not authorized to send Apple events/i.test(details)) return "macOS 未授权抖音续火花控制 Chrome。";
+  if (/Executing JavaScript through AppleScript is turned off/i.test(details)) return "Chrome 未开启 Apple 事件中的 JavaScript。";
+  if (/page has no focus/i.test(details)) return "Chrome 窗口没有焦点，请让它保持在前台并重试。";
+  if (/conversation list scan timed out/i.test(details)) return "扫描会话超时，请重开选人页面重试。";
+  if (stage === "chrome") return "无法打开 Chrome，请确认已安装并能启动 Chrome。";
+  if (stage === "messages") return "抖音私信列表未加载，请确认已登录且私信列表有会话。";
+  return "无法读取私信会话列表，请重开选人页面重试。";
+}
+
+async function pickUi(fromApp = false) {
   const { createServer } = require("node:http");
   const { randomBytes } = require("node:crypto");
   const token = randomBytes(32).toString("hex");
@@ -189,6 +202,7 @@ async function pickUi() {
   let port;
   let url;
   let scan;
+  let stage = "chrome";
   let committed = false;
 
   const server = createServer((req, res) => {
@@ -208,6 +222,7 @@ async function pickUi() {
     async function handle() {
       const pageRequest = req.method === "GET" && req.url === "/";
       const scanRequest = req.method === "GET" && req.url === "/scan";
+      const progressRequest = req.method === "GET" && req.url === "/scan-status";
       const saveRequest = req.method === "POST" && req.url === "/save";
       const request = {
         address: req.socket.remoteAddress,
@@ -216,15 +231,16 @@ async function pickUi() {
         token: req.headers["x-picker-token"],
       };
       const hosts = req.rawHeaders.filter((header, i) => i % 2 === 0 && header.toLowerCase() === "host");
-      if (hosts.length !== 1 || !pickerRequestAllowed(request, port, scanRequest || saveRequest ? token : undefined)) {
+      if (hosts.length !== 1 || !pickerRequestAllowed(request, port, scanRequest || progressRequest || saveRequest ? token : undefined)) {
         return reply(403, { error: "Forbidden" });
       }
-      if (!pageRequest && !scanRequest && !saveRequest) return reply(404, { error: "Not found" });
+      if (!pageRequest && !scanRequest && !progressRequest && !saveRequest) return reply(404, { error: "Not found" });
       resetIdle();
       if (pageRequest) return reply(200, page, true);
+      if (progressRequest) return reply(200, { stage });
       if (scanRequest) {
         scan ??= withRunLock(async () => {
-          const result = await ensureReady(true);
+          const result = await ensureReady(true, (current) => { stage = current; });
           const model = pickerModel(result, loadList());
           if (server.listening) {
             try {
@@ -236,7 +252,12 @@ async function pickUi() {
           scan = undefined; // let a page reload retry instead of replaying the failure
           throw error;
         });
-        return reply(200, await scan);
+        try {
+          return reply(200, await scan);
+        } catch (error) {
+          console.error(`Picker: ${error.message}`);
+          return reply(500, { error: pickerScanError(error, stage) });
+        }
       }
 
       if (req.headers["content-type"] !== "application/json") return reply(415, { error: "Expected application/json" });
@@ -264,7 +285,7 @@ async function pickUi() {
         server.close();
         for (const socket of sockets) if (socket !== req.socket) socket.destroy();
       });
-      reply(200, { count: names.size });
+      reply(200, { count: names.size, fromApp });
     }
 
     handle().catch((error) => {
@@ -445,7 +466,7 @@ async function main() {
     return;
   }
   if (args.includes("--pick-ui")) {
-    await pickUi();
+    await pickUi(args.includes("--from-app"));
     return;
   }
   if (args.includes("--pick")) {
@@ -510,9 +531,11 @@ async function run(args) {
   const scheduled = args.includes("--scheduled");
   const list = loadList();
   if (list === null) throw new Error(`send list ${LIST_FILE} is unreadable; fix or re-save it with --pick-ui`);
-  const legacy = legacySchedule(scheduled, list);
+  const requiresList = args.includes("--require-list");
+  const legacy = !requiresList && legacySchedule(scheduled, list);
   if (!legacy && (!list?.names.size || (scheduled && !list.scheduled))) {
     if (!scheduled || dryRun) console.log("没有启用的发送名单。用 --pick 勾选会话并设置发送模式。");
+    else if (requiresList) console.log("定时发送已暂停：请保存非空名单并设置为定时模式。");
     return;
   }
 
@@ -549,6 +572,7 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
       delete state.failedAt;
       saveState(state);
     }
+    if (!dryRun) console.log(`续火花: sent 0, skipped ${requested.length}, failed 0`);
     return;
   }
 
@@ -571,6 +595,7 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
   }
   if (!targets.length) {
     console.log("没有待发送会话。");
+    console.log(`续火花: sent 0, skipped ${new Set([...pending, ...skippedNames]).size}, failed 0`);
     return;
   }
 
@@ -626,7 +651,7 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
   const sentList = results.filter((r) => r.ok && !r.skipped);
   const skippedList = results.filter((r) => r.skipped);
   const sent = sentList.length;
-  const skipped = skippedList.length;
+  const skipped = new Set([...skippedList.map((r) => r.name), ...pending, ...skippedNames]).size;
   const failed = results.filter((r) => !r.ok);
 
   const aborted = untried.length > 0 || noFocusStreak >= NO_FOCUS_LIMIT;
@@ -641,7 +666,7 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
   console.log(summary);
   const names = (list) => (list.length ? list.map((r) => r.name).join("、") : "无");
   console.log(`已发送 (${sent}): ${names(sentList)}`);
-  console.log(`未续火-今天已发过 (${skipped}): ${names(skippedList)}`);
+  console.log(`未续火-今天已发过 (${skippedList.length}): ${names(skippedList)}`);
   console.log(`失败 (${failed.length}): ${failed.length ? "" : "无"}`);
   for (const f of failed) console.log(`  FAIL ${f.name}: ${f.reason}`);
   if (aborted) {

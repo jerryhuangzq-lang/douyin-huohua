@@ -136,7 +136,7 @@ final class AppModelTests: XCTestCase {
     }
 
     @MainActor
-    func testEnabledScheduleWarnsForManualListOnly() {
+    func testEnabledScheduleDistinguishesManualAndMissingLists() {
         let service = Service(status: .enabled)
         let current = ListFixture(FriendList(names: ["Fixture"], scheduled: false))
         let model = model(service: service, loadFriendList: { current.value })
@@ -149,6 +149,51 @@ final class AppModelTests: XCTestCase {
         current.value = nil
         model.refreshFriendList()
         XCTAssertFalse(model.scheduleNeedsListMode)
+        XCTAssertTrue(model.scheduleMissingList)
+    }
+
+    @MainActor
+    func testEmptyListPreventsRegistration() {
+        let service = Service()
+        let model = model(service: service, loadFriendList: { FriendList(names: [], scheduled: true) })
+        model.setSchedule(true)
+        XCTAssertEqual(service.calls, [])
+        XCTAssertEqual(model.diagnostics?.title, "还没选好友")
+    }
+
+    @MainActor
+    func testEachSendReplacesThePreviousResult() async {
+        let outputs = [
+            ["续火花: sent 4, skipped 0, failed 0"],
+            ["今天已发过，跳过 4 个会话。", "续火花: sent 0, skipped 4, failed 0"],
+            [],
+        ]
+        var run = 0
+        let model = model(start: { _, _, _, _ in
+            defer { run += 1 }
+            return Child(finished: true, lines: outputs[run])
+        })
+        await model.runNow()
+        XCTAssertEqual(model.lastResult?.sent, 4)
+        await model.runNow()
+        XCTAssertEqual(model.lastResult?.skipped, 4)
+        XCTAssertEqual(model.lastRunMessage, "今天已发过，跳过 4 个会话。")
+        await model.runNow()
+        XCTAssertNil(model.lastResult)
+        XCTAssertEqual(model.lastRunMessage, "本次没有发送")
+    }
+
+    @MainActor
+    func testPendingSendShowsWarningAlongsideCurrentCounts() async {
+        let model = model(start: { _, _, _, _ in
+            Child(finished: true, lines: [
+                "上次发送结果待核实，今天跳过：Fixture",
+                "续火花: sent 0, skipped 1, failed 0",
+            ], exitCode: 1)
+        })
+        await model.runNow()
+        XCTAssertEqual(model.lastResult?.skipped, 1)
+        XCTAssertEqual(model.diagnostics?.title, "上次发送结果待核实")
     }
 
     func testCountsParseFromCLIOutput() {
@@ -165,7 +210,7 @@ final class AppModelTests: XCTestCase {
     private func model(
         installed: Bool = true, service: Service = Service(), desired: Bool = false,
         legacy: @escaping @MainActor () -> [URL] = { [] },
-        loadFriendList: @escaping @MainActor () -> FriendList? = { nil },
+        loadFriendList: @escaping @MainActor () -> FriendList? = { FriendList(names: ["Fixture"], scheduled: true) },
         start: @escaping AppModel.StartProcess = { _, _, _, _ in XCTFail("Unexpected child process"); return Child(finished: true) }
     ) -> AppModel {
         AppModel(
@@ -229,8 +274,11 @@ private final class Child: AppChildProcess {
     private let output: AsyncStream<OutputLine>.Continuation
     private let state = OSAllocatedUnfairLock(initialState: false)
     var cancelled: Bool { state.withLock { $0 } }
-    init(finished: Bool = false) {
+    private let exitCode: Int32
+    init(finished: Bool = false, lines initialOutput: [String] = [], exitCode: Int32 = 0) {
+        self.exitCode = exitCode
         (lines, output) = AsyncStream.makeStream()
+        for text in initialOutput { output.yield(OutputLine(stream: .stdout, text: text)) }
         if finished { output.finish() }
     }
     func cancel() {
@@ -238,6 +286,6 @@ private final class Child: AppChildProcess {
         output.finish()
     }
     func wait() async -> ProcessResult {
-        ProcessResult(exitCode: 0, terminationReason: .exit, wasCancelled: cancelled)
+        ProcessResult(exitCode: exitCode, terminationReason: .exit, wasCancelled: cancelled)
     }
 }

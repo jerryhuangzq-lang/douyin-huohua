@@ -28,7 +28,7 @@ enum ScheduledRun {
         do {
             let process = try ProcessRunner.start(
                 executableURL: paths.nodeURL,
-                arguments: [paths.scriptURL.path, "--run", "--scheduled"],
+                arguments: [paths.scriptURL.path, "--run", "--scheduled", "--require-list"],
                 workingDirectoryURL: paths.coreDirectoryURL,
                 environment: environment
             )

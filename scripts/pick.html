@@ -29,7 +29,7 @@
 <body>
 <main>
   <h1>续火花名单</h1>
-  <p id="status" role="status">扫描中…</p>
+  <p id="status" role="status">等待 Chrome…</p>
   <form id="picker" hidden>
     <div class="bar savebar">
       <output id="count" aria-live="polite"></output>
@@ -78,10 +78,30 @@
   }
 
   async function load() {
+    const labels = { chrome: "等待 Chrome…", messages: "等待私信加载…", scan: "扫描会话…" };
+    const headers = { "X-Picker-Token": token };
+    let scanning = true;
+    function showProgress() {
+      fetch("/scan-status", { headers })
+        .then((response) => response.ok ? response.json() : null)
+        .then((progress) => {
+          if (scanning && progress && Object.hasOwn(labels, progress.stage)) {
+            status.textContent = labels[progress.stage];
+          }
+        })
+        .catch(() => {})
+        .finally(() => { if (scanning) setTimeout(showProgress, 750); });
+    }
+
+    showProgress();
     try {
-      const response = await fetch("/scan", { headers: { "X-Picker-Token": token } });
-      if (!response.ok) throw new Error("Scan failed");
+      const response = await fetch("/scan", { headers });
       const model = await response.json();
+      scanning = false;
+      if (!response.ok) {
+        status.textContent = model.error || "扫描失败，请重开选人页面重试。";
+        return;
+      }
       const rows = document.createDocumentFragment();
       for (const item of model.rows) {
         const row = document.createElement("li");
@@ -111,7 +131,8 @@
       updateCount();
       form.hidden = false;
     } catch (_) {
-      status.textContent = "扫描失败。请确认 Chrome 已登录抖音私信，再重开选人页面。";
+      scanning = false;
+      status.textContent = "与选人服务的连接中断，请重开选人页面重试。";
     }
   }
 
@@ -131,9 +152,9 @@
         body: JSON.stringify({ names, scheduled }),
       });
       if (!response.ok) throw new Error("Save failed");
-      const { count } = await response.json();
+      const { count, fromApp } = await response.json();
       form.hidden = true;
-      status.textContent = `已保存 ${count} 人`;
+      status.textContent = `已保存 ${count} 人${fromApp ? "，请回到抖音续火花 App。" : ""}`;
     } catch (_) {
       status.textContent = "保存失败。请再试一次。";
       // #status scrolls out of view in a long list; the sticky bar is where the user is looking.

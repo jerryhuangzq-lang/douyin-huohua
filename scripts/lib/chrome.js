@@ -37,13 +37,14 @@ function runJs(js) {
   return execFileSync("osascript", [AS_SCRIPT, CFG.urlNeedle, js], { encoding: "utf8" }).trim();
 }
 
-async function waitFor(js, ok, timeoutMs, intervalMs) {
+async function waitFor(js, ok, timeoutMs, intervalMs, onError) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
       const value = runJs(js);
       if (ok(value)) return value;
-    } catch (_) {
+    } catch (error) {
+      onError?.(error);
       // AppleScript can fail while Chrome or the page is still loading.
     }
     await sleep(intervalMs);
@@ -225,20 +226,30 @@ async function scanAll(full = false) {
   return scan;
 }
 
-async function ensureReady(full = false) {
+async function ensureReady(full = false, onStage) {
+  const reportPermissionFailure = onStage && ((error) => {
+    const details = `${error.message}
+${error.stderr || ""}`;
+    if (/-1743|not authorized to send Apple events|Executing JavaScript through AppleScript is turned off/i.test(details)) {
+      throw error;
+    }
+  });
+  onStage?.("chrome");
   let probe = "";
   try {
     probe = runJs("(function(){return location.href})()");
-  } catch (_) {
+  } catch (error) {
+    reportPermissionFailure?.(error);
     probe = "";
   }
   if (!probe || probe.includes("__NO_TAB__") || probe.includes("__NO_WINDOW__")) {
     execFileSync("open", ["-a", "Google Chrome", CFG.url]);
   }
 
+  onStage?.("messages");
   // The full-page chat (CFG.url) has no drawer to open: it is ready once its search box exists.
   const imEntry = `(function(){return document.querySelector(${JSON.stringify(S.searchInput)})?'YES':'NO'})()`;
-  let entry = await waitFor(imEntry, (v) => v === "YES", 20000, 1000);
+  let entry = await waitFor(imEntry, (v) => v === "YES", 20000, 1000, reportPermissionFailure);
   if (!entry) {
     // A cold Chrome start or a discarded tab can take far longer than 20 s; one
     // reload wakes it instead of failing the whole day.
@@ -247,7 +258,7 @@ async function ensureReady(full = false) {
     } catch (_) {
       // No douyin tab (yet); the second wait below covers the cold-start path.
     }
-    entry = await waitFor(imEntry, (v) => v === "YES", 60000, 1500);
+    entry = await waitFor(imEntry, (v) => v === "YES", 60000, 1500, reportPermissionFailure);
   }
   if (!entry) throw new Error("douyin chat page not loaded or not logged in (no search box)");
 
@@ -257,10 +268,12 @@ async function ensureReady(full = false) {
     `(function(){return document.querySelectorAll(${JSON.stringify(S.conversationItem)}).length>0?'YES':'NO'})()`,
     (v) => v === "YES",
     30000,
-    700
+    700,
+    reportPermissionFailure
   );
   if (!ready) throw new Error("private message list is empty (not logged in or failed to load)");
 
+  onStage?.("scan");
   return scanAll(full);
 }
 

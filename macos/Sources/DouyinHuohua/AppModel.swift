@@ -37,6 +37,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var scheduleStatus: SMAppService.Status = .notRegistered
     @Published private(set) var friendList: FriendList?
     @Published private(set) var lastResult: RunResult?
+    @Published private(set) var lastRunMessage: String?
     @Published private(set) var diagnostics: Advice?
     @Published private(set) var diagnosticIsError = false
     @Published private(set) var refreshWarning: String?
@@ -81,8 +82,9 @@ final class AppModel: ObservableObject {
     var busy: Bool { state != .idle || prompt != nil || quitting }
     var hasChild: Bool { child != nil }
     var friendCount: Int { friendList?.names.count ?? 0 }
-    var scheduleNeedsListMode: Bool { scheduleOn && friendList.map { $0.scheduled != true } == true }
-    var needsAttention: Bool { diagnostics != nil || refreshWarning != nil || needsApproval || scheduleNeedsListMode }
+    var scheduleMissingList: Bool { scheduleOn && friendCount == 0 }
+    var scheduleNeedsListMode: Bool { scheduleOn && friendCount > 0 && friendList?.scheduled != true }
+    var needsAttention: Bool { diagnostics != nil || refreshWarning != nil || needsApproval || scheduleMissingList || scheduleNeedsListMode }
 
     func refreshFriendList() {
         friendList = loadFriendList()
@@ -133,6 +135,7 @@ final class AppModel: ObservableObject {
     func setSchedule(_ enabled: Bool) {
         guard !busy else { return }
         if enabled {
+            guard hasListForSchedule() else { return }
             guard installLocationOK() else {
                 prompt = .installLocation
                 return
@@ -147,6 +150,15 @@ final class AppModel: ObservableObject {
         changeSchedule(enabled)
     }
 
+    private func hasListForSchedule() -> Bool {
+        refreshFriendList()
+        guard friendCount > 0 else {
+            showAdvice(Advice(title: "还没选好友", steps: ["请先选择并保存至少一位好友，再开启定时。"]))
+            return false
+        }
+        return true
+    }
+
     func dismissPrompt() {
         prompt = nil
     }
@@ -154,7 +166,7 @@ final class AppModel: ObservableObject {
     @discardableResult
     func confirmLegacyRemoval() -> Task<Void, Never>? {
         // SwiftUI can dismiss the alert binding before delivering its explicit action.
-        guard prompt != .installLocation, state == .idle, !quitting, installLocationOK() else { return nil }
+        guard prompt != .installLocation, state == .idle, !quitting, installLocationOK(), hasListForSchedule() else { return nil }
         prompt = nil
         state = .togglingSchedule
         return Task { await removeLegacyAndEnable() }
@@ -194,6 +206,7 @@ final class AppModel: ObservableObject {
                 showAdvice(Advice(title: "仍有旧定时任务", steps: ["请确认旧任务已移除，再开启定时。"]))
                 return
             }
+            guard hasListForSchedule() else { return }
             changeSchedule(true)
         } catch {
             reportError("旧定时任务移除失败", error)
@@ -227,24 +240,45 @@ final class AppModel: ObservableObject {
     private func runNode(_ option: String, as operation: State) async {
         guard !busy else { return }
         state = operation
+        if operation == .running {
+            lastResult = nil
+            lastRunMessage = nil
+        }
         defer {
             state = .idle
             if operation == .picking, !quitting { refreshFriendList() }
         }
         diagnostics = nil
         do {
-            let outcome = try await collectProcess(paths.nodeURL, [paths.scriptURL.path, option], nil)
+            var arguments = [paths.scriptURL.path, option]
+            if operation == .picking { arguments.append("--from-app") }
+            let outcome = try await collectProcess(paths.nodeURL, arguments, nil)
             guard !outcome.result.wasCancelled, !quitting else { return }
             let result = operation == .running ? outcome.lines.lazy
                 .filter { $0.stream == .stdout }
                 .compactMap { RunResult(output: $0.text) }.first : nil
-            if let result { lastResult = result }
+            if operation == .running {
+                lastResult = result
+                lastRunMessage = outcome.lines.first { $0.stream == .stdout &&
+                    $0.text.hasPrefix("今天已发过，跳过 ") }?.text
+                if result == nil, lastRunMessage == nil {
+                    lastRunMessage = outcome.result.exitCode == 0 ? "本次没有发送" : "本次运行未完成"
+                }
+            }
             if let advice = ErrorAdvisor.advise(exitCode: outcome.result.exitCode, lines: outcome.lines) {
                 showAdvice(advice, isError: outcome.result.exitCode != 75)
+            } else if operation == .running, outcome.lines.contains(where: {
+                $0.stream == .stdout && $0.text.hasPrefix("上次发送结果待核实，今天跳过：")
+            }) {
+                showAdvice(Advice(
+                    title: "上次发送结果待核实",
+                    steps: ["本次已跳过待核实的会话。请展开运行日志查看名单，并到抖音私信确认贴纸是否已发出。"]
+                ))
             } else if outcome.result.exitCode != 0, result == nil {
                 showAdvice(Advice(title: "任务未完成", steps: ["退出码：\(outcome.result.exitCode)。请查看运行日志。"]), isError: true)
             }
         } catch {
+            if operation == .running { lastRunMessage = "本次运行未能启动" }
             reportError("无法启动续火花任务", error)
         }
     }
