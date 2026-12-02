@@ -1,104 +1,198 @@
 # douyin-huohua
 
-自动在抖音网页版里为需要的会话发送「续火花」贴纸。Drives your logged-in Chrome (macOS) to keep Douyin chat streaks alive. Also usable as a Claude Code skill (see `SKILL.md`).
+自动在抖音网页版里为指定好友发送「续火花」贴纸的 macOS 小工具。
+
+> 本项目基于你本机已登录的 Google Chrome 运行，**零第三方代码依赖**（不需要懂编程，不需要装 Git、Xcode 或运行 `npm install`）。  
+> 如需作为 Claude Code Skill 使用，请查看 [`SKILL.md`](./SKILL.md)。
+
+---
 
 ## 免责声明 / Disclaimer
 
-**请在使用前阅读。**
+**请在使用前阅读：**
 
-- 本脚本会**代表你自动向其他用户发送消息**。这类自动化可能违反抖音（字节跳动）的用户协议或使用条款，可能导致账号被限制、警告甚至封禁。是否使用、风险与后果均由你自己承担。
-- 本项目与抖音/字节跳动无任何关联，非官方工具。
-- 仅供个人学习与研究。请勿用于骚扰、营销或任何批量/商业用途，请勿修改后向不知情的人群发送消息。
-- 脚本使用你自己已登录的浏览器会话，不读取、不保存你的账号密码。页面结构变化后脚本可能失效，请自行检查 `config.json` 里的选择器。
-- 软件按「现状」提供，不附带任何担保。
+* 本脚本会**代表你自动向其他用户发送消息**。这类自动化操作可能违反抖音（字节跳动）的用户协议或使用条款，存在账号被限制、警告甚至封禁的风险，是否使用及相关后果均由你自己承担。
+* 本项目与抖音 / 字节跳动无任何关联，非官方工具，仅供个人学习与研究。请勿用于骚扰、营销或任何批量/商业用途。
+* 脚本仅复用了你自己已登录的 Chrome 会话，**不会读取或保存你的账号密码**。若抖音网页改版导致脚本失效，请检查 `config.json` 中的页面选择器。
+* 软件按「现状」提供，不附带任何担保。
 
-This script **automatically sends messages to other people on your behalf**. Such automation may violate Douyin's (ByteDance's) Terms of Service and could lead to warnings, restrictions or a ban on your account. Use at your own risk. This is an unofficial project, not affiliated with Douyin/ByteDance, intended for personal use only — not for spam, marketing or bulk/commercial use. Provided "as is", without warranty of any kind.
+---
 
-## 安装与准备 / Setup & Install
+## 一、开始前需要准备什么（依赖清单）
 
-> **系统要求**：仅支持 **macOS**（Windows / Linux 不支持，脚本依赖 macOS 的 AppleScript、`lockf` 与 `launchd`）。
-> 本项目**零第三方依赖**，无需 `npm install`，也无需安装 Git 或 Xcode。
+仅支持 **macOS（苹果电脑）**，不支持 Windows 和 Linux。你只需要准备好下面 **2 个软件**：
 
-### 1. 安装必备软件
+| 需要准备 | 说明 | 是否必装 |
+| :--- | :--- | :--- |
+| **Google Chrome** | 用来打开已登录的抖音网页版。**不支持** Safari、Edge、Arc 等其他浏览器。 | ✅ 必装 |
+| **Node.js（16 及以上）** | 用来运行本工具的底层环境。Mac 出厂不自带，需下载官方安装包。 | ✅ 必装 |
+| **Git / Xcode / Homebrew** | 本项目零第三方依赖，**不需要**装这些开发工具，也不用执行 `npm install`。 | ❌ 不需要 |
 
-1. **Google Chrome**：必须使用 Chrome（不支持 Safari / Edge / Arc）。安装后打开 `https://www.douyin.com` 并登录你的抖音账号，确认能正常打开私信页 `https://www.douyin.com/chat?isPopup=1`。
-2. **Node.js（≥ 16）**：macOS 出厂不带 Node.js。前往 [nodejs.org](https://nodejs.org/) 下载 macOS `.pkg` 安装包直接安装即可（会安装到 `/usr/local/bin/node`，可被快捷指令和定时任务直接找到）。
+> 本工具用到的 AppleScript、`lockf`、`launchd` 均为 macOS 系统自带，无需额外安装。
 
-### 2. 获取项目
+---
 
-- **方式 A（免装 Git，推荐零开发背景用户）**：打开 GitHub 仓库页面，点击 `Code` → `Download ZIP`，解压到一个固定目录（如「文稿」下）。
-- **方式 B（使用 Git）**：
+## 二、保姆级安装与配置步骤
+
+### 第 1 步：安装 Google Chrome 并登录抖音
+
+1. 如果电脑里还没有 Chrome，前往 [google.com/chrome](https://www.google.com/chrome/) 下载并安装。
+2. 打开 Chrome，访问 [抖音网页版](https://www.douyin.com) 并登录你的账号。
+3. 登录成功后，在地址栏打开私信页：`https://www.douyin.com/chat?isPopup=1`，确认能正常看到你的聊天列表。
+
+### 第 2 步：安装 Node.js（小白推荐官方 `.pkg` 安装包）
+
+1. 前往 Node.js 官网：[nodejs.org](https://nodejs.org/)。
+2. 下载标有 **LTS（长期支持版）** 的 **macOS 安装包（`.pkg` 格式）**。
+3. 双击下载好的 `.pkg` 文件，一路点击「继续」完成安装。
+   * *为什么推荐 `.pkg`？* 它会自动把 Node.js 安装到系统标准路径 `/usr/local/bin/node`，后续使用「快捷指令」和「定时任务」时都能直接找到，省去配置环境变量的麻烦。
+4. **验证是否装好**：
+   * 按 `Command (⌘) + 空格`，输入 `终端`（Terminal）并回车打开。
+   * 输入下面这行命令并回车：
+     ```bash
+     node -v
+     ```
+   * 只要显示类似 `v20.x.x` 或 `v22.x.x`（数字大于等于 16），就说明安装成功了。
+
+### 第 3 步：下载本项目
+
+* **方式 A：直接下载压缩包（推荐，免装 Git）**
+  1. 在本页面右上角点击绿色的 **`Code`** 按钮 → 点击 **`Download ZIP`**。
+  2. 双击解压下载好的压缩包。
+  3. **把解压后的文件夹移动到一个固定位置**（例如「文稿 / Documents」里），以后不要随意移动或删除它，否则定时任务和快捷指令会找不到路径。
+* **方式 B：如果你会用 Git**
   ```bash
   git clone https://github.com/jerryhuangzq-lang/douyin-huohua.git
   ```
-  > 如从其他电脑直接拷贝文件夹，请勿附带旧机器的 `state/` 目录或 `~/.douyin-huohua/`。
 
-### 3. 开启 Chrome 与 macOS 权限（必做）
+> 注意：如果是从另一台 Mac 直接拷贝文件夹，请勿附带旧电脑里的 `state/` 目录或 `~/.douyin-huohua/`。
 
-1. **开启 Chrome 的 Apple 事件 JS 权限**（默认关闭，不开无法控制页面）：
-   - 打开 Chrome 顶部菜单栏：**`显示 (View)` → `开发者 (Developer)` → 勾选 `允许 Apple 事件中的 JavaScript`（`Allow JavaScript from Apple Events`）**。
+### 第 4 步：开启 Chrome 与 macOS 权限（必做，最容易漏）
+
+1. **开启 Chrome 的 Apple 事件 JS 权限**（默认关闭，不开无法自动点击页面）：
+   * 打开 Chrome，点击屏幕最顶部菜单栏的：**`显示` → `开发者` → 勾选 `允许 Apple 事件中的 JavaScript`**。
+   * *(英文系统路径：`View` → `Developer` → `Allow JavaScript from Apple Events`)*
 2. **允许 macOS 自动化控制权限**：
-   - 首次运行时系统会弹窗询问是否允许「终端」（或「快捷指令」）控制 **Google Chrome**，请务必点击**允许**。
-   - 如不慎拒绝（报错 `-1743` 或 `not authorized to send Apple events`），请前往 **`系统设置 → 隐私与安全性 → 自动化`** 中开启对应权限。
+   * 首次运行脚本时，系统会弹窗询问“是否允许「终端」（或「快捷指令」）控制 Google Chrome”，请务必点击 **「允许」**。
+   * 如果不小心点了拒绝，请打开 **`系统设置 → 隐私与安全性 → 自动化`**，找到「终端」或「快捷指令」，把下面的 **Google Chrome** 开关打开。
 
-### 4. 首次初始化
+### 第 5 步：首次运行并勾选好友名单
 
-打开「终端」，进入项目目录后依次执行：
-
-```bash
-cd <项目目录>
-node scripts/huohua.js --self-test   # 1. 纯逻辑自检，不碰 Chrome
-node scripts/huohua.js --pick-ui     # 2. 在 Chrome 勾选名单与发送模式（手动/定时）并保存
-node scripts/huohua.js --dry-run     # 3. 预览待发送名单，不发送
-node scripts/huohua.js --run         # 4. 首次实发，确认权限弹窗均已允许
-```
-
-## 使用 / Usage
-
-以下命令在仓库目录执行：
+1. 打开「终端」，输入 `cd `（注意 `cd` 后面有一个空格），**直接把第 3 步解压好的项目文件夹拖进终端窗口里**，然后按回车进入项目目录。
+2. 依次复制运行下面 4 条命令（每输一条按一次回车）：
 
 ```bash
-node scripts/huohua.js --self-test   # 纯逻辑自检，不碰 Chrome
-node scripts/huohua.js --pick-ui     # 在 Chrome 编辑名单和发送模式
-node scripts/huohua.js --pick        # 在终端编辑名单和发送模式
-node scripts/huohua.js --dry-run     # 只列出目标，不发送
-node scripts/huohua.js --run         # 发送
-node scripts/huohua.js --run --only "好友名"
-node scripts/huohua.js --mark-sent "好友名"   # 把指定会话标记为今天已发送（不发送，用于跳过）
-node scripts/huohua.js --mark-failed          # 把本次运行里验证失败的会话标记为已发送
-node scripts/huohua.js --version
+# 1. 纯逻辑自检（不会动 Chrome，确认环境正常）
+node scripts/huohua.js --self-test
+
+# 2. 在 Chrome 中打开选人界面：勾选要续火花的好友、选择「手动」或「定时」并保存
+node scripts/huohua.js --pick-ui
+
+# 3. 预览今天将要发送的名单（只看不发）
+node scripts/huohua.js --dry-run
+
+# 4. 首次实际发送（确认弹出的权限窗口都点了「允许」）
+node scripts/huohua.js --run
 ```
 
-用 `--pick-ui` 在 Chrome 勾选最近 92 天聊过的会话，选择「手动」或「定时」后保存。页面只编辑名单。用 `--dry-run` 查看待发送名单，或用 `--run` 发给勾选会话。已有名单时，后台任务只在保存为定时模式后发送；还没有名单时，后台任务沿用灰火花和「重燃中」规则。保存空名单即可停发。
+> 说明：`--pick-ui` 会列出最近 92 天聊过的会话供你勾选。勾选并保存后，如果以后想彻底停发，只需再次打开选人界面并**保存空名单**即可。
 
-在 macOS「快捷指令」中，添加「运行 Shell 脚本」并填入下面任一行（`<repo>` 换成本仓库路径；首次使用需在「快捷指令」设置中开启允许运行脚本，并在弹窗时允许控制 Chrome）。无需打开终端。
+---
 
-```sh
-<repo>/scripts/pick.command   # 改名单，不发送
-<repo>/scripts/run.command    # 按名单立即续火
-```
+## 三、日常使用方式（选一种即可）
 
-> 通过 ZIP 下载时若 `.command` 文件缺少执行权限，可在终端运行一次 `chmod +x scripts/pick.command scripts/run.command`；直接双击如被系统拦截，右键选择「打开」一次即可。
+配置完成后，日常不需要再记命令，推荐下面两种最省心的方式：
 
-### 运行注意事项
+### 方式一：用 Mac 自带「快捷指令」一键运行（手动触发）
 
-- **保持亮屏且不锁屏**：脚本需要把 Chrome 置前并让页面获得焦点（`document.hasFocus()`）；锁屏、休眠或 Chrome 无法置前时，连续 3 个目标无焦点会中止运行。
-- **保持抖音登录态**：网页版掉登录或偶尔触发验证时，需在 Chrome 中手动重新登录或过一下验证。
+适合习惯自己点一下再发的用户，以后不用开终端：
 
-## 定时任务 / Scheduled job
+1. 打开 Mac 自带的 **「快捷指令」** App，点击顶部菜单栏 **`快捷指令 → 设置 → 高级`**，勾选 **「允许运行脚本」**。
+2. 新建一个快捷指令，在右侧搜索并添加 **「运行 Shell 脚本」**。
+3. 在脚本框里填入下面任意一行（把 `<项目路径>` 换成你实际放文件夹的路径）：
+   ```bash
+   <项目路径>/scripts/pick.command   # 修改好友名单（不发送）
+   <项目路径>/scripts/run.command    # 按名单立即续火花
+   ```
+4. 首次运行时，弹窗询问是否允许控制 Chrome 请点「允许」。你也可以把它固定到菜单栏或程序坞，点一下就能跑。
+
+> **如果双击 `.command` 文件被系统拦截或提示无权限**：  
+> * 右键点击文件 → 选择「打开」一次即可绕过系统拦截；  
+> * 如果通过 ZIP 下载后缺少执行权限，在终端进入项目目录运行一次：`chmod +x scripts/pick.command scripts/run.command`。
+
+### 方式二：开启后台定时任务（全自动）
+
+适合想让电脑每天自动续火的用户：
+
+1. 先用 `--pick-ui`（或 `pick.command`）把模式设为 **「定时」** 并保存名单。
+2. 在终端进入项目目录，运行一次安装命令：
+   ```bash
+   bash scripts/install.sh
+   ```
+3. **运行规则**：
+   * 电脑**亮屏醒着**时每 10 分钟检查一次，按北京时间**每天最多自动尝试一次**。
+   * 电脑合盖睡眠期间错过的检查，会在你唤醒亮屏后自动补跑。
+   * 如果某天自动发送失败，可以随时手动运行一次 `--run`（或点 `run.command`）补发。
+4. **卸载定时任务**：
+   ```bash
+   bash scripts/install.sh --uninstall
+   ```
+
+---
+
+## 四、使用注意事项与常见问题（FAQ）
+
+* **运行时需保持亮屏且不锁屏**：脚本需要把 Chrome 切到前台并获取页面焦点。锁屏、休眠或 Chrome 无法置前时，连续 3 个好友无焦点会自动中止运行。
+* **保持抖音登录状态**：网页版如果掉登录或偶尔弹出滑块验证，需要在 Chrome 里手动重新登录或过一下验证。
+
+| 遇到的问题 / 报错 | 原因与解决方法 |
+| :--- | :--- |
+| 终端提示 `command not found: node` | 还没安装 Node.js，或者不是用官网 `.pkg` 安装的。请按「第 2 步」下载官方 `.pkg` 重装，装完后**重开一个终端窗口**再试。 |
+| 报错 `-1743` 或 `not authorized to send Apple events` | 没给 macOS 自动化权限。前往 **`系统设置 → 隐私与安全性 → 自动化`**，开启「终端」/「快捷指令」控制 Chrome 的权限。 |
+| 脚本提示无法执行 JS 或控制不了 Chrome | Chrome 没开权限。检查 Chrome 顶部菜单栏 **`显示 → 开发者 → 允许 Apple 事件中的 JavaScript`** 是否已勾选。 |
+| 双击 `.command` 提示「无法验证开发者」或无权限 | 右键文件选「打开」；若仍提示权限不足，在项目目录终端执行 `chmod +x scripts/pick.command scripts/run.command`。 |
+| 定时任务装好了但没有自动发 | 检查两点：① 是否在 `--pick-ui` 里把模式保存为了 **「定时」**（手动模式下定时任务不会发）；② 电脑是否处于亮屏未锁屏状态。 |
+
+---
+
+<details>
+<summary><b>五、进阶说明（完整命令、环境变量与运行机制，普通用户可忽略）</b></summary>
+
+### 完整命令行参数
+
+以下命令均在项目根目录执行：
 
 ```bash
-bash scripts/install.sh              # launchd 任务：醒着时每 10 分钟检查，按北京时间每天最多尝试一次
-bash scripts/install.sh --uninstall
+node scripts/huohua.js --self-test            # 纯逻辑自检，不碰 Chrome
+node scripts/huohua.js --pick-ui              # 在 Chrome 编辑名单和发送模式
+node scripts/huohua.js --pick                 # 在终端编辑名单和发送模式
+node scripts/huohua.js --dry-run              # 只列出目标，不发送
+node scripts/huohua.js --run                  # 执行发送
+node scripts/huohua.js --run --only "好友名"   # 仅对指定好友执行发送
+node scripts/huohua.js --mark-sent "好友名"    # 将指定会话标记为今日已发（用于跳过）
+node scripts/huohua.js --mark-failed          # 将本次运行中验证失败的会话标记为已发
+node scripts/huohua.js --version              # 查看版本
 ```
 
-机器睡眠期间错过的检查会在唤醒时合并触发；定时任务开始时即记录当天的尝试，失败后可以用 `--run` 手动重试。launchd 标签默认为 `com.<你的用户名>.douyin-huohua`，可用环境变量覆盖（安装和卸载时要使用同一个值）：
+### 名单与兜底规则
 
-```bash
-HUOHUA_LABEL=com.example.douyin-huohua bash scripts/install.sh
-HUOHUA_LABEL=com.example.douyin-huohua bash scripts/install.sh --uninstall
-```
+* **已有名单时**：后台定时任务仅在保存为「定时」模式后发送；保存空名单即可停发。
+* **尚未配置名单时**：后台任务沿用「灰火花」和「重燃中」规则自动识别目标。
 
-运行记录与日志保存在 `~/.douyin-huohua/`（可用环境变量 `HUOHUA_HOME` 改位置；定时任务安装时会把该值写入 plist，手动运行与定时任务共用同一目录）。旧版放在包目录 `state/` 里的记录会在首次运行时一次性复制过来，之后只读新位置，旧文件不会被改动。
+### 数据目录与环境变量
 
-手动与定时任务共用一把锁。手动运行遇到占用会以 75 退出；定时任务等下一次检查。点击贴纸前会先保存待核实记录。如果点击时程序中断，当天重跑会列出并跳过该好友。核实已经送达后可用 `--mark-sent "好友名"` 登记。发送记录损坏时会停止并报告文件路径。名单中所有人当天都已处理时，重跑会直接显示结果，省去 Chrome 扫描。
+* **状态与日志目录**：默认保存在 `~/.douyin-huohua/`。可通过环境变量 `HUOHUA_HOME` 自定义路径（安装定时任务时会将该值写入 plist，手动与定时共用同一目录）。旧版位于包目录 `state/` 的记录会在首次运行时一次性复制迁移，旧文件不会被改动。
+* **自定义 launchd 标签**：默认为 `com.<你的用户名>.douyin-huohua`，可通过 `HUOHUA_LABEL` 覆盖（安装和卸载必须使用同一个值）：
+  ```bash
+  HUOHUA_LABEL=com.example.douyin-huohua bash scripts/install.sh
+  HUOHUA_LABEL=com.example.douyin-huohua bash scripts/install.sh --uninstall
+  ```
+
+### 并发锁与防重复发送机制
+
+* 手动运行与定时任务共用一把锁：手动运行遇到占用会以退出码 `75` 退出；定时任务则等待下一次检查。
+* 点击贴纸前会先写入「待核实」记录。若点击瞬间程序中断，当天重跑会列出并跳过该好友，避免重复发消息；人工确认已送达后可用 `--mark-sent "好友名"` 登记。
+* 若发送记录文件损坏，程序会立即停止并输出文件路径。
+* 当名单内所有好友当天均已处理完毕时，重跑会直接输出结果，跳过 Chrome 扫描。
+
+</details>
