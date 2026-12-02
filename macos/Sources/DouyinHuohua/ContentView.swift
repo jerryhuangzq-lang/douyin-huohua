@@ -7,6 +7,7 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var model: AppModel
     @State private var showChromeGuide = false
+    @State private var detailsExpanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -34,6 +35,9 @@ struct ContentView: View {
                 model.updateScheduleStatus()
                 model.refreshFriendList()
             }
+        }
+        .onChange(of: model.lastDetails) { _ in
+            detailsExpanded = false
         }
         .alert(
             model.prompt == .legacyTasks ? "发现旧的命令行定时任务" : "请先安装 App",
@@ -153,7 +157,7 @@ struct ContentView: View {
 
         if let result = model.lastResult {
             HStack(spacing: 8) {
-                Text(model.lastRunMessage ?? "已发送 \(result.sent) · 跳过 \(result.skipped) · 失败 \(result.failed)")
+                Text(model.lastRunMessage ?? result.summaryText)
                     .foregroundStyle(result.failed > 0 ? Color.red : Color.secondary)
                 Spacer(minLength: 0)
                 Text(resultTime(result.date))
@@ -162,6 +166,73 @@ struct ContentView: View {
             }
         } else if let message = model.lastRunMessage {
             Text(message).foregroundStyle(.secondary)
+        }
+
+        if let details = model.lastDetails, details.hasAny {
+            detailsDisclosure(details)
+        }
+    }
+
+    private func detailsDisclosure(_ details: RunDetails) -> some View {
+        let totalRows = details.failed.count + details.skipped.count + details.untried.count
+        return DisclosureGroup("查看名单", isExpanded: $detailsExpanded) {
+            let content = VStack(alignment: .leading, spacing: 8) {
+                if !details.failed.isEmpty {
+                    detailEntryGroup("失败", entries: details.failed, isFailure: true)
+                }
+                if !details.skipped.isEmpty {
+                    detailEntryGroup("跳过", entries: details.skipped, isFailure: false)
+                }
+                if !details.untried.isEmpty {
+                    detailNameGroup("未处理", names: details.untried)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 4)
+
+            if totalRows > 8 {
+                ScrollView { content }
+                    .frame(height: 200)
+            } else {
+                content
+            }
+        }
+        .foregroundStyle(.secondary)
+    }
+
+    private func detailEntryGroup(_ title: String, entries: [RunDetails.Entry], isFailure: Bool) -> some View {
+        let color: Color = isFailure ? .red : .secondary
+        return VStack(alignment: .leading, spacing: 4) {
+            Text("\(title) (\(entries.count))")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(color)
+            ForEach(Array(entries.enumerated()), id: \.offset) { _, entry in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(entry.name)
+                        .font(.callout)
+                        .foregroundStyle(color)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 4)
+                    Text(RunDetails.localizedReason(entry.reason))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
+            }
+        }
+    }
+
+    private func detailNameGroup(_ title: String, names: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("\(title) (\(names.count))")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            ForEach(Array(names.enumerated()), id: \.offset) { _, name in
+                Text(name)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
         }
     }
 

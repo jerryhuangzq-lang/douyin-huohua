@@ -167,8 +167,77 @@ async function testConcurrentScanLease() {
   assert.equal(scan1.done, false);
 }
 
+async function testWhitespaceAmbiguousScan() {
+  let scrollTop = 0;
+  const scroller = {
+    scrollHeight: 1200,
+    clientHeight: 600,
+    get scrollTop() {
+      return scrollTop;
+    },
+    set scrollTop(v) {
+      scrollTop = Math.min(Math.max(0, v), this.scrollHeight - this.clientHeight);
+    },
+    parentElement: null,
+    getBoundingClientRect() {
+      return { top: 0 };
+    },
+  };
+  const makeScrolledRow = (opts) => {
+    const row = makeFakeRow(opts);
+    row.getBoundingClientRect = () => ({ top: opts.top - scroller.scrollTop });
+    return row;
+  };
+  const rows = [
+    makeScrolledRow({ name: "a b", time: "刚刚", avatarSrc: "https://img/1.png", top: 100, parentElement: scroller }),
+    makeScrolledRow({ name: "a\u00a0b", time: "刚刚", avatarSrc: "https://img/2.png", top: 170, parentElement: scroller }),
+    makeScrolledRow({ name: "c\u00a0d", time: "刚刚", avatarSrc: "https://img/3.png", top: 240, parentElement: scroller }),
+  ];
+  const document = {
+    body: {},
+    querySelector(sel) {
+      return sel === S.conversationItem ? rows[0] || null : null;
+    },
+    querySelectorAll(sel) {
+      return sel === S.conversationItem ? rows : [];
+    },
+  };
+  scroller.parentElement = document.body;
+
+  const timers = [];
+  const ctx = vm.createContext({
+    document,
+    window: {},
+    Date,
+    Math,
+    Object,
+    Array,
+    String,
+    Promise,
+    setTimeout(fn) {
+      timers.push(fn);
+      return timers.length;
+    },
+  });
+  const flushMicrotasks = () => new Promise((r) => setImmediate(r));
+
+  assert.equal(vm.runInContext(jsStartScan(true), ctx), "STARTED");
+  for (let steps = 0; steps < 30 && timers.length > 0; steps++) {
+    const fn = timers.shift();
+    fn();
+    await flushMicrotasks();
+  }
+
+  assert.equal(ctx.window.__huohuaScan.done, true);
+  const result = JSON.parse(vm.runInContext(JS_SCAN_RESULT, ctx));
+  assert.deepEqual(result.ambiguous.slice().sort(), ["a b", "a\u00a0b"]);
+  assert.equal(result.ambiguous.includes("c\u00a0d"), false);
+  assert.deepEqual(result.items.map((item) => item.name), ["a b", "a\u00a0b", "c\u00a0d"]);
+}
+
 (async () => {
   testPureFunctionsInEmptyContext();
   await testConcurrentScanLease();
+  await testWhitespaceAmbiguousScan();
   console.log("passed: empty-vm isolation, !matches(streakIcon) avatar lookup, and concurrent scanId lease cancellation, list-order scan result");
 })();

@@ -35,6 +35,7 @@ const {
   ageDays,
   withinPickWindow,
   ensureReady,
+  normalizeTitle,
   titleMatches,
   focusTabByUrl,
   openUrlInChrome,
@@ -49,10 +50,16 @@ function classify(item) {
 
 function ambiguousNames(items, ambiguous = []) {
   const result = new Set(ambiguous);
-  const seen = new Set();
+  const byNorm = new Map();
   for (const { name } of items) {
-    if (seen.has(name)) result.add(name);
-    seen.add(name);
+    const norm = normalizeTitle(name);
+    const prev = byNorm.get(norm);
+    if (prev !== undefined) {
+      result.add(prev);
+      result.add(name);
+    } else {
+      byNorm.set(norm, name);
+    }
   }
   return result;
 }
@@ -406,6 +413,9 @@ function selfTest() {
     ["Lindy", "catbb", false],
     ["🌧", "🌧", true],
     ["☁", "🌧", false],
+    ["Yukiey 🐾孙妤琦", "Yukiey\u00a0🐾孙妤琦", true],
+    ["Yukiey🐾孙妤琦", "Yukiey\u00a0🐾孙妤琦", false],
+    ["a  b", "a b", true],
   ];
   for (const [title, name, want] of titles) {
     if (titleMatches(title, name) !== want) throw new Error(`self-test failed: titleMatches(${JSON.stringify(title)}, ${JSON.stringify(name)}) expected ${want}`);
@@ -432,6 +442,8 @@ function selfTest() {
   assert.throws(() => withinPickWindow(5), TypeError);
   eq([parseList({ names: ["gray"] }).scheduled, parseList({ names: ["gray"], scheduled: true }).scheduled, parseList({ names: [12] })], [false, true, null], "saved send mode");
   eq(listTargets([...rows, { ...rows[1], avatarSrc: "other" }], new Set(["gray", "lit", "none"])).map((t) => t.name), ["lit", "none"], "skip duplicate names and honor checked chats");
+  eq([...ambiguousNames([{ name: "a b" }, { name: "a\u00a0b" }])].sort(), ["a b", "a\u00a0b"], "whitespace-variant names are both ambiguous");
+  eq([...ambiguousNames([{ name: "x" }])], [], "lone name is not ambiguous");
   eq([titleMatches("a-b", "ab"), titleMatches("same", "same")], [false, true], "exact title verification");
   const pickerRequest = { address: "127.0.0.1", host: "127.0.0.1:49152", origin: "http://127.0.0.1:49152", token: "correct" };
   eq(pickerRequestAllowed(pickerRequest, 49152, "correct"), true, "valid loopback picker request");
@@ -555,6 +567,23 @@ async function run(args) {
   }
 }
 
+function buildSkippedDetails(groups) {
+  const seen = new Set();
+  const skipped = [];
+  for (const [names, reason] of groups) {
+    for (const name of names) {
+      if (seen.has(name)) continue;
+      seen.add(name);
+      skipped.push({ name, reason });
+    }
+  }
+  return skipped;
+}
+
+function printRunDetails({ failed = [], skipped = [], untried = [] }) {
+  console.log(`续火花详情: ${JSON.stringify({ failed, skipped, untried })}`);
+}
+
 async function processTargets({ state, scheduled, list, legacy, only, dryRun }) {
   const alreadySent = sentNames(state);
   const requested = list && [...list.names].filter((name) => !only || name === only);
@@ -572,7 +601,14 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
       delete state.failedAt;
       saveState(state);
     }
-    if (!dryRun) console.log(`续火花: sent 0, skipped ${requested.length}, failed 0`);
+    if (!dryRun) {
+      const skipped = requested.map((name) => ({
+        name,
+        reason: pending.includes(name) ? "pending" : "sent_today",
+      }));
+      console.log(`续火花: sent 0, skipped ${skipped.length}, failed 0`);
+      printRunDetails({ skipped });
+    }
     return;
   }
 
@@ -594,8 +630,13 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
     return;
   }
   if (!targets.length) {
+    const skipped = buildSkippedDetails([
+      [pending, "pending"],
+      [skippedNames, "duplicate"],
+    ]);
     console.log("没有待发送会话。");
-    console.log(`续火花: sent 0, skipped ${new Set([...pending, ...skippedNames]).size}, failed 0`);
+    console.log(`续火花: sent 0, skipped ${skipped.length}, failed 0`);
+    printRunDetails({ skipped });
     return;
   }
 
@@ -651,7 +692,12 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
   const sentList = results.filter((r) => r.ok && !r.skipped);
   const skippedList = results.filter((r) => r.skipped);
   const sent = sentList.length;
-  const skipped = new Set([...skippedList.map((r) => r.name), ...pending, ...skippedNames]).size;
+  const skippedDetails = buildSkippedDetails([
+    [skippedList.map((r) => r.name), "sent_today"],
+    [pending, "pending"],
+    [skippedNames, "duplicate"],
+  ]);
+  const skipped = skippedDetails.length;
   const failed = results.filter((r) => !r.ok);
 
   const aborted = untried.length > 0 || noFocusStreak >= NO_FOCUS_LIMIT;
@@ -664,6 +710,11 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
   saveState(state);
   const summary = `续火花: sent ${sent}, skipped ${skipped}, failed ${failed.length}${aborted ? `, not tried ${untried.length} (aborted: no page focus)` : ""}`;
   console.log(summary);
+  printRunDetails({
+    failed: failed.map((r) => ({ name: r.name, reason: String(r.reason ?? "") })),
+    skipped: skippedDetails,
+    untried: untried.map((t) => t.name),
+  });
   const names = (list) => (list.length ? list.map((r) => r.name).join("、") : "无");
   console.log(`已发送 (${sent}): ${names(sentList)}`);
   console.log(`未续火-今天已发过 (${skippedList.length}): ${names(skippedList)}`);

@@ -108,9 +108,10 @@ function jsStartScan(full = false) {
     if(!sc)return 'NO_SCROLLER';
     const id=(window.__huohuaScanId=(window.__huohuaScanId||0)+1);
     const stale=()=>window.__huohuaScanId!==id;
-    const scan=(window.__huohuaScan={items:Object.create(null),order:[],done:false,partial:false,ambiguous:Object.create(null),slots:Object.create(null)});
+    const scan=(window.__huohuaScan={items:Object.create(null),order:[],done:false,partial:false,ambiguous:Object.create(null),slots:Object.create(null),normNames:Object.create(null)});
     const withinPickWindow=${withinPickWindow.toString()};
     const ageDays=${ageDays.toString()};
+    const normalizeTitle=${normalizeTitle.toString()};
     const cutoff=${full ? PICK_DAYS : OLD_DAYS};
     const deadline=Date.now()+${full ? PICK_SCAN_MS : 140000};
     const collect=()=>{
@@ -133,6 +134,12 @@ function jsStartScan(full = false) {
         const ys=(scan.slots[name]??=[]);
         if(!ys.some(v=>Math.abs(v-y)<=30))ys.push(y);
         if(ys.length>1)scan.ambiguous[name]=true;
+        // titleMatches collapses whitespace, so chats differing only in whitespace cannot be told apart once opened.
+        const nk=normalizeTitle(name);
+        const rawGroup=(scan.normNames[nk]??=Object.create(null));
+        rawGroup[name]=true;
+        const raws=Object.keys(rawGroup);
+        if(raws.length>1)raws.forEach(r=>{scan.ambiguous[r]=true});
         const age=ageDays(it.querySelector(S.timeStr)?.textContent);
         if(${full}&&!withinPickWindow(age,cutoff))return;
         // Keyed by name alone (order keeps list position: numeric names would sort first as object keys): a late-loading avatar must not turn one chat into two items.
@@ -304,9 +311,13 @@ const SCROLL_LIST_TOP = `(function(){const S=${JSON.stringify(S)};let a=document
 // Scroll the conversation list one page down: MOVED, BOTTOM (could not move) or NO_SCROLLER.
 const SCROLL_LIST_PAGE = `(function(){const S=${JSON.stringify(S)};let a=document.querySelector(S.conversationItem);while(a&&a!==document.body){if(a.scrollHeight>a.clientHeight+20)break;a=a.parentElement}if(!a||a===document.body)return 'NO_SCROLLER';const b=a.scrollTop;a.scrollTop=b+(a.clientHeight||600);return a.scrollTop>b+1?'MOVED':'BOTTOM'})()`;
 
+function normalizeTitle(value) {
+  return String(value || "").replace(/\s+/g, " ").trim();
+}
+
 // The full-page chat sets document.title to the open chat's name.
 function titleMatches(title, name) {
-  return Boolean(name) && String(title || "").trim() === String(name).trim();
+  return Boolean(name) && normalizeTitle(title) === normalizeTitle(name);
 }
 
 const JS_TITLE_EDITOR = `(function(){return JSON.stringify([document.title,!!document.querySelector(${JSON.stringify(S.editor)})])})()`;
@@ -482,7 +493,7 @@ async function sendToInner(target, state) {
   saveState(state);
   const emojiClick = runJs(`(function(){
     const S=${JSON.stringify(S)};
-    if(document.title.trim()!==${JSON.stringify(target.name.trim())})return 'CHAT_CHANGED';
+    if(document.title.replace(/\\s+/g,' ').trim()!==${JSON.stringify(normalizeTitle(target.name))})return 'CHAT_CHANGED';
     const NAME=${JSON.stringify(CFG.emojiName)};
     const ce=document.querySelector(S.editor);
     if(ce)ce.focus();
@@ -529,6 +540,7 @@ module.exports = {
   scanAll,
   ensureReady,
   jsClickRow,
+  normalizeTitle,
   titleMatches,
   waitChatOpen,
   openByRow,

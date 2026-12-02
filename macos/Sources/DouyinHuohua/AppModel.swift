@@ -37,6 +37,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var scheduleStatus: SMAppService.Status = .notRegistered
     @Published private(set) var friendList: FriendList?
     @Published private(set) var lastResult: RunResult?
+    @Published private(set) var lastDetails: RunDetails?
     @Published private(set) var lastRunMessage: String?
     @Published private(set) var diagnostics: Advice?
     @Published private(set) var diagnosticIsError = false
@@ -242,6 +243,7 @@ final class AppModel: ObservableObject {
         state = operation
         if operation == .running {
             lastResult = nil
+            lastDetails = nil
             lastRunMessage = nil
         }
         defer {
@@ -257,8 +259,12 @@ final class AppModel: ObservableObject {
             let result = operation == .running ? outcome.lines.lazy
                 .filter { $0.stream == .stdout }
                 .compactMap { RunResult(output: $0.text) }.first : nil
+            let details = operation == .running ? outcome.lines.lazy
+                .filter { $0.stream == .stdout }
+                .compactMap { RunDetails(output: $0.text) }.first : nil
             if operation == .running {
                 lastResult = result
+                lastDetails = details
                 lastRunMessage = outcome.lines.first { $0.stream == .stdout &&
                     $0.text.hasPrefix("今天已发过，跳过 ") }?.text
                 if result == nil, lastRunMessage == nil {

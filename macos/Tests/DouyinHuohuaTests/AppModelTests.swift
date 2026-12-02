@@ -203,7 +203,87 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(result?.skipped, 48)
         XCTAssertEqual(result?.failed, 2)
         XCTAssertEqual(result?.date, date)
+        XCTAssertEqual(result?.summaryText, "已发送 4 · 跳过 48 · 失败 2")
+        XCTAssertEqual(RunResult(output: "续火花: sent 4, skipped 0, failed 1", date: date)?.summaryText, "已发送 4 · 失败 1")
         XCTAssertNil(RunResult(output: "fatal: unavailable", date: date))
+    }
+
+    func testRunDetailsParseFromCLIOutput() {
+        let valid = RunDetails(
+            output: #"续火花详情: {"failed":[{"name":"A","reason":"open chat: title mismatch"}],"skipped":[{"name":"B","reason":"sent_today"}],"untried":["C"]}"#
+        )
+        XCTAssertEqual(
+            valid,
+            RunDetails(
+                failed: [.init(name: "A", reason: "open chat: title mismatch")],
+                skipped: [.init(name: "B", reason: "sent_today")],
+                untried: ["C"]
+            )
+        )
+        XCTAssertEqual(valid?.hasAny, true)
+
+        let empty = RunDetails(output: #"续火花详情: {"failed":[],"skipped":[],"untried":[]}"#)
+        XCTAssertEqual(empty, RunDetails())
+        XCTAssertEqual(empty?.hasAny, false)
+
+        XCTAssertNil(RunDetails(output: "续火花: sent 1, skipped 0, failed 0"))
+        XCTAssertNil(RunDetails(output: ""))
+        XCTAssertNil(RunDetails(output: "续火花详情: {not-json"))
+        XCTAssertNil(RunDetails(output: "续火花详情: {}"))
+    }
+
+    func testRunDetailsReasonMapping() {
+        XCTAssertEqual(
+            RunDetails.localizedReason("open chat: page has no focus (Chrome in background, tab hidden or screen locked)"),
+            "Chrome 不在前台"
+        )
+        XCTAssertEqual(RunDetails.localizedReason(#"open chat: opened chat title mismatch (title: "x")"#), "打开的会话对不上")
+        XCTAssertEqual(RunDetails.localizedReason("open chat: not found in the chat list"), "列表里没找到")
+        XCTAssertEqual(RunDetails.localizedReason("chat editor did not appear"), "聊天输入框没出现")
+        XCTAssertEqual(RunDetails.localizedReason("sent_today"), "今天已发过")
+        XCTAssertEqual(RunDetails.localizedReason("pending"), "上次结果待核实")
+        XCTAssertEqual(RunDetails.localizedReason("duplicate"), "有同名会话")
+        XCTAssertEqual(RunDetails.localizedReason("emoji item: NO_ITEM"), "emoji item: NO_ITEM")
+    }
+
+    @MainActor
+    func testRunDetailsClearedOnNewSendAndIgnoreMalformedLine() async {
+        let outputs: [[String]] = [
+            [
+                "续火花: sent 0, skipped 1, failed 1",
+                #"续火花详情: {"failed":[{"name":"Alice","reason":"chat editor did not appear"}],"skipped":[{"name":"Bob","reason":"duplicate"}],"untried":[]}"#,
+            ],
+            ["续火花: sent 1, skipped 0, failed 0"],
+            ["续火花: sent 1, skipped 0, failed 0", "续火花详情: {broken"],
+        ]
+        let pendingChild = Child(lines: outputs[1])
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        var run = 0
+        let model = model(start: { _, _, _, _ in
+            defer { run += 1 }
+            if run == 1 {
+                signal.yield()
+                signal.finish()
+                return pendingChild
+            }
+            return Child(finished: true, lines: outputs[run])
+        })
+
+        await model.runNow()
+        XCTAssertEqual(model.lastDetails?.failed, [.init(name: "Alice", reason: "chat editor did not appear")])
+        XCTAssertEqual(model.lastDetails?.skipped, [.init(name: "Bob", reason: "duplicate")])
+
+        let secondRun = Task { await model.runNow() }
+        for await _ in started { break }
+        XCTAssertNil(model.lastDetails)
+        pendingChild.finish()
+        await secondRun.value
+        XCTAssertNil(model.lastDetails)
+
+        await model.runNow()
+        XCTAssertNotNil(model.lastResult)
+        XCTAssertEqual(model.lastResult?.sent, 1)
+        XCTAssertNil(model.lastDetails)
     }
 
     @MainActor
@@ -283,6 +363,9 @@ private final class Child: AppChildProcess {
     }
     func cancel() {
         state.withLock { $0 = true }
+        output.finish()
+    }
+    func finish() {
         output.finish()
     }
     func wait() async -> ProcessResult {
