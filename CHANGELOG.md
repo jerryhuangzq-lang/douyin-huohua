@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-01 - v0.2.0: native macOS app
+
+- New `DouyinHuohua.app` (Apple silicon, macOS 13+) with Node v22.23.5 built in: pick friends, send now, daily toggle, Chinese diagnostics with a link to System Settings, run log, and a drawn three-step guide for Chrome's 「允许 Apple 事件中的 JavaScript」.
+- Daily runs are an `SMAppService` LaunchAgent inside the app, so Chrome control is granted to the app once (verified in `tccd`: the responsible process is the app, not the bundled node). After an ad-hoc update the app re-registers the agent on launch, because launchd pins it to the old cdhash.
+- Send list picker: the 保存 bar stays pinned to the top; a failed save is shown there.
+- Script core split into `scripts/lib/chrome.js` and `scripts/lib/state.js`; all page selectors live in `config.json`; shared run lock (busy manual run exits 75).
+- Build from source: `bash macos/scripts/build-dmg.sh --arch arm64`; 43 offline Swift tests plus `npm test`.
+
 ## 2026-11-13 - open chats by clicking list rows
 
 - After the scan, each target is opened by clicking its row in the conversation list, in scan order. The list is not reset between targets; a row that is not mounted is found by scrolling down a page, restarting from the top once.
