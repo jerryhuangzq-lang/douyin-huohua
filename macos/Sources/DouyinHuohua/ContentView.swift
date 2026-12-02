@@ -1,0 +1,300 @@
+import AppKit
+import HuohuaCore
+import ServiceManagement
+import SwiftUI
+
+struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject var model: AppModel
+    @State private var showChromeGuide = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            header
+            if let advice = model.diagnostics { diagnostic(advice) }
+            form
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 16)
+        .padding(.bottom, 8)
+        .frame(width: 420)
+        .task {
+            model.refreshFriendList()
+            model.refreshOnLaunch()
+            #if DEBUG
+            model.showDiagnosticPreview()
+            if CommandLine.arguments.contains("--preview-chrome-guide") { showChromeGuide = true }
+            #endif
+        }
+        .sheet(isPresented: $showChromeGuide) {
+            ChromeGuideView { showChromeGuide = false }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                model.updateScheduleStatus()
+                model.refreshFriendList()
+            }
+        }
+        .alert(
+            model.prompt == .legacyTasks ? "发现旧的命令行定时任务" : "请先安装 App",
+            isPresented: Binding(get: { model.prompt != nil }, set: { if !$0 { model.dismissPrompt() } }),
+            presenting: model.prompt
+        ) { prompt in
+            if prompt == .legacyTasks {
+                Button("移除旧的命令行定时任务", role: .destructive) {
+                    model.confirmLegacyRemoval()
+                }
+                Button("取消", role: .cancel) { model.dismissPrompt() }
+            } else {
+                Button("好", role: .cancel) { model.dismissPrompt() }
+            }
+        } message: { prompt in
+            Text(prompt == .legacyTasks
+                ? "移除旧任务后，才能由这个 App 管理定时续火花。"
+                : "先把 App 拖进「应用程序」再开启。")
+        }
+    }
+
+    @ViewBuilder
+    private var form: some View {
+        let sections = Form {
+            Section("准备") { chromeSetupHint }
+            Section("续火") { streakControls }
+            Section("自动") { scheduleControls }
+            Section { logs }
+        }
+        .formStyle(.grouped)
+
+        if #available(macOS 14, *) {
+            sections.contentMargins(.vertical, 4, for: .scrollContent)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            sections.fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "flame.fill")
+                .font(.system(size: 28))
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("抖音续火花").font(.title2.weight(.semibold))
+                    Spacer()
+                    statusBadge
+                }
+                Text("保持 Chrome 已登录抖音网页版，并让屏幕亮着")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var statusBadge: some View {
+        let running = model.state != .idle
+        let color: Color = running ? .blue : model.needsAttention ? .orange : .secondary
+        return HStack(spacing: 5) {
+            if running {
+                ProgressView().controlSize(.small).tint(.blue)
+                    .accessibilityHidden(true)
+            }
+            Text(!running && model.needsAttention ? "需要处理" : model.state.label)
+                .font(.caption.weight(.medium))
+        }
+        .foregroundStyle(color)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(color.opacity(0.12), in: Capsule())
+    }
+
+    // Chrome exposes no API to flip this switch, so the app can only point at the menu item.
+    private var chromeSetupHint: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "curlybraces")
+                .frame(width: 23)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("在 Chrome 里允许 Apple 事件中的 JavaScript")
+                Text("Chrome 菜单栏：显示 → 开发者 → 允许 Apple 事件中的 JavaScript（只需打开一次）")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            Button("看图示") { showChromeGuide = true }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+        .help("英文版 Chrome：View → Developer → Allow JavaScript from Apple Events")
+    }
+
+    @ViewBuilder
+    private var streakControls: some View {
+        actionRow(
+            "立即续火花", icon: "paperplane.fill",
+            subtitle: model.friendCount == 0 ? "还没选好友" : "将发送给 \(model.friendCount) 位好友"
+        ) {
+            Button("发送") { Task { await model.runNow() } }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(model.busy || model.friendCount == 0)
+        }
+
+        actionRow("选择续火花好友", icon: "person.2.fill", subtitle: "在 Chrome 里勾选名单") {
+            Button(model.state == .picking ? "取消" : "选择好友", action: togglePicker)
+                .buttonStyle(.bordered)
+                .disabled(model.busy && model.state != .picking)
+        }
+
+        if let result = model.lastResult {
+            HStack(spacing: 8) {
+                Text("已发送 \(result.sent) · 跳过 \(result.skipped) · 失败 \(result.failed)")
+                    .foregroundStyle(result.failed > 0 ? Color.red : Color.secondary)
+                Spacer(minLength: 0)
+                Text(resultTime(result.date))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var scheduleControls: some View {
+        Toggle(isOn: Binding(get: { model.scheduleOn }, set: model.setSchedule)) {
+            rowTitle("每天自动续火花", subtitle: "每天自动续一次，需要 Mac 开机且已登录")
+        }
+        .toggleStyle(.switch)
+        .disabled(model.busy)
+
+        if model.needsApproval {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("请在登录项中允许后台运行")
+                    .foregroundStyle(.orange)
+                Button("去登录项允许") { SMAppService.openSystemSettingsLoginItems() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+        if model.scheduleNeedsListMode {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("名单里设置的是手动模式，定时不会发送")
+                    .foregroundStyle(.orange)
+                Button("打开选好友页面切换", action: togglePicker)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(model.busy)
+            }
+        }
+        if let warning = model.refreshWarning {
+            Text(warning).foregroundStyle(.orange)
+        }
+    }
+
+    private func actionRow<Action: View>(
+        _ title: String, icon: String, subtitle: String, @ViewBuilder action: () -> Action
+    ) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .frame(width: 23)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            rowTitle(title, subtitle: subtitle)
+            Spacer(minLength: 4)
+            action()
+        }
+    }
+
+    private func rowTitle(_ title: String, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+            Text(subtitle).font(.callout).foregroundStyle(.secondary)
+        }
+    }
+
+    private func diagnostic(_ advice: HuohuaCore.Advice) -> some View {
+        let color: Color = model.diagnosticIsError ? .red : .orange
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(color)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(advice.title).bold()
+                ForEach(advice.steps.indices, id: \.self) { index in
+                    Text("\(index + 1). \(advice.steps[index])").font(.callout)
+                }
+                if let url = advice.settingsURL {
+                    Button("打开系统设置") { NSWorkspace.shared.open(url) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                } else if advice.title.contains("Apple 事件中的 JavaScript") {
+                    Button("看图示") { showChromeGuide = true }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(10)
+        .background(color.opacity(model.diagnosticIsError ? 0.10 : 0.12), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var logs: some View {
+        DisclosureGroup(isExpanded: $model.logsExpanded) {
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(model.logs.isEmpty ? "暂无日志" : model.logs.joined(separator: "\n"))
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Color.clear.frame(height: 1).id("log-bottom")
+                    }
+                }
+                .frame(height: min(160, max(52, CGFloat(model.logs.count) * 16 + 2)))
+                .onAppear { scroll.scrollTo("log-bottom", anchor: .bottom) }
+                .onChange(of: model.logs) { _ in scroll.scrollTo("log-bottom", anchor: .bottom) }
+            }
+            .padding(.top, 6)
+        } label: {
+            HStack {
+                Text("运行日志")
+                Spacer()
+                Button {
+                    let pasteboard = NSPasteboard.general
+                    pasteboard.clearContents()
+                    pasteboard.setString(model.logs.joined(separator: "\n"), forType: .string)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("复制日志")
+                .accessibilityLabel("复制日志")
+                .disabled(model.logs.isEmpty)
+            }
+        }
+    }
+
+    private func togglePicker() {
+        if model.state == .picking {
+            model.cancelPicker()
+        } else {
+            Task { await model.pick() }
+        }
+    }
+
+    private func resultTime(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        let isToday = Calendar.current.isDateInToday(date)
+        formatter.dateFormat = isToday ? "HH:mm" : "M月d日 HH:mm"
+        return (isToday ? "今天 " : "") + formatter.string(from: date)
+    }
+}

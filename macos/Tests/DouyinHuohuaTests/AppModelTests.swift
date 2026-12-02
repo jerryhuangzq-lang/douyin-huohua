@@ -1,0 +1,243 @@
+import Foundation
+import HuohuaCore
+import os
+import ServiceManagement
+import XCTest
+@testable import DouyinHuohua
+
+final class AppModelTests: XCTestCase {
+    @MainActor
+    func testInstallGatePrecedesLegacyRemoval() {
+        let model = model(installed: false, legacy: { XCTFail("Install location must be checked first"); return [] })
+        model.setSchedule(true)
+        XCTAssertEqual(model.prompt, .installLocation)
+        XCTAssertEqual(model.state, .idle)
+    }
+
+    @MainActor
+    func testLegacyPromptCanBeCancelledWithoutStartingAChild() {
+        let fake = URL(fileURLWithPath: "/fixtures/com.test.douyin-huohua.plist")
+        let service = Service()
+        let model = model(service: service, legacy: { [fake] })
+        model.setSchedule(true)
+        XCTAssertEqual(model.prompt, .legacyTasks)
+        XCTAssertEqual(service.calls, [])
+        model.dismissPrompt()
+        XCTAssertNil(model.prompt)
+        XCTAssertEqual(model.state, .idle)
+        XCTAssertEqual(service.calls, [])
+    }
+
+    @MainActor
+    func testLegacyRemovalPrecedesRegistration() async {
+        let file = URL(fileURLWithPath: "/fixtures/com.test.douyin-huohua.plist")
+        let service = Service()
+        var files = [file]
+        let model = model(service: service, legacy: { files }, start: { url, args, _, env in
+            XCTAssertEqual(service.calls, [])
+            XCTAssertEqual(url.path, "/bin/bash")
+            XCTAssertEqual(args.last, "--uninstall")
+            XCTAssertEqual(env?["HUOHUA_LABEL"], "com.test.douyin-huohua")
+            files = []
+            return Child(finished: true)
+        })
+        model.setSchedule(true)
+        model.dismissPrompt()
+        await model.confirmLegacyRemoval()?.value
+        XCTAssertEqual(service.calls, ["register"])
+        XCTAssertTrue(model.scheduleOn)
+    }
+
+    @MainActor
+    func testLegacyRemovalUsesPlistLabelAndRemovesDifferentlyNamedOriginal() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("com.filename.douyin-huohua.plist")
+        let plist = try PropertyListSerialization.data(
+            fromPropertyList: ["Label": "com.actual.douyin-huohua", "RunAtLoad": true], format: .binary, options: 0
+        )
+        try plist.write(to: file)
+        let service = Service()
+        let model = model(service: service, legacy: { FileManager.default.fileExists(atPath: file.path) ? [file] : [] },
+                          start: { _, _, _, environment in
+            XCTAssertEqual(environment?["HUOHUA_LABEL"], "com.actual.douyin-huohua")
+            return Child(finished: true)
+        })
+        model.setSchedule(true)
+        await model.confirmLegacyRemoval()?.value
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(service.calls, ["register"])
+    }
+
+    @MainActor
+    func testQuitBeforeLegacyChildStartsPreventsRemovalAndRegistration() async {
+        let file = URL(fileURLWithPath: "/fixtures/com.test.douyin-huohua.plist")
+        let service = Service()
+        let model = model(service: service, legacy: { [file] })
+        model.setSchedule(true)
+        let operation = model.confirmLegacyRemoval()
+        XCTAssertEqual(model.state, .togglingSchedule)
+        XCTAssertFalse(model.hasChild)
+        XCTAssertNil(model.cancelForQuit())
+        await operation?.value
+        XCTAssertEqual(model.state, .idle)
+        XCTAssertEqual(service.calls, [])
+    }
+
+    func testScheduledLogKeepsCompleteUTF8LinesAtCutoff() {
+        let data = Data("首行中文\n保留行\n".utf8)
+        let limit = Data("保留行\n".utf8).count
+        XCTAssertEqual(String(data: ScheduledRun.recentLogLines(data, limit: limit), encoding: .utf8), "保留行\n")
+        XCTAssertEqual(String(data: ScheduledRun.recentLogLines(data, limit: limit + 2), encoding: .utf8), "保留行\n")
+        XCTAssertTrue(ScheduledRun.recentLogLines(Data("中文".utf8), limit: 2).isEmpty)
+    }
+
+    @MainActor
+    func testRefreshRunsOnlyOnceAndFailureShowsRecovery() {
+        let service = Service(status: .enabled, fails: true)
+        let model = model(service: service, desired: true)
+        model.refreshOnLaunch()
+        model.refreshOnLaunch()
+        XCTAssertEqual(service.calls, ["unregister", "register"])
+        XCTAssertNotNil(model.refreshWarning)
+    }
+
+    @MainActor
+    func testQuitCancelsChildAndPreventsStartingAnother() async {
+        let child = Child()
+        var starts = 0
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let model = model(start: { _, _, _, _ in
+            starts += 1
+            signal.yield()
+            signal.finish()
+            return child
+        })
+        let task = Task { await model.pick() }
+        for await _ in started { break }
+        XCTAssertEqual(model.state, .picking)
+        await model.runNow()
+        _ = await model.cancelForQuit()?.wait()
+        await task.value
+        XCTAssertTrue(child.cancelled)
+        XCTAssertEqual(starts, 1)
+    }
+
+    @MainActor
+    func testRunWithNoFriendsDoesNotLaunchAndReadFailureClearsCount() async {
+        let current = ListFixture(FriendList(names: ["Fixture"], scheduled: true))
+        let model = model(loadFriendList: { current.value })
+        model.refreshFriendList()
+        XCTAssertEqual(model.friendCount, 1)
+        current.value = nil
+        await model.runNow()
+        XCTAssertEqual(model.friendCount, 0)
+    }
+
+    @MainActor
+    func testEnabledScheduleWarnsForManualListOnly() {
+        let service = Service(status: .enabled)
+        let current = ListFixture(FriendList(names: ["Fixture"], scheduled: false))
+        let model = model(service: service, loadFriendList: { current.value })
+        model.refreshOnLaunch()
+        model.refreshFriendList()
+        XCTAssertTrue(model.scheduleNeedsListMode)
+        current.value = FriendList(names: ["Fixture"], scheduled: true)
+        model.refreshFriendList()
+        XCTAssertFalse(model.scheduleNeedsListMode)
+        current.value = nil
+        model.refreshFriendList()
+        XCTAssertFalse(model.scheduleNeedsListMode)
+    }
+
+    func testCountsParseFromCLIOutput() {
+        let date = Date(timeIntervalSince1970: 100)
+        let result = RunResult(output: "续火花: sent 4, skipped 48, failed 2, not tried 9 (aborted: no page focus)", date: date)
+        XCTAssertEqual(result?.sent, 4)
+        XCTAssertEqual(result?.skipped, 48)
+        XCTAssertEqual(result?.failed, 2)
+        XCTAssertEqual(result?.date, date)
+        XCTAssertNil(RunResult(output: "fatal: unavailable", date: date))
+    }
+
+    @MainActor
+    private func model(
+        installed: Bool = true, service: Service = Service(), desired: Bool = false,
+        legacy: @escaping @MainActor () -> [URL] = { [] },
+        loadFriendList: @escaping @MainActor () -> FriendList? = { nil },
+        start: @escaping AppModel.StartProcess = { _, _, _, _ in XCTFail("Unexpected child process"); return Child(finished: true) }
+    ) -> AppModel {
+        AppModel(
+            schedule: ScheduleController(service: service, store: Store(desired: desired), cdhashProvider: Hash()),
+            paths: RuntimePaths(nodeURL: URL(fileURLWithPath: "/fixture/node"), coreDirectoryURL: URL(fileURLWithPath: "/fixture")),
+            installLocationOK: { installed }, legacyPlists: legacy, loadFriendList: loadFriendList, startProcess: start
+        )
+    }
+}
+
+@MainActor
+private final class ListFixture {
+    var value: FriendList?
+    init(_ value: FriendList?) { self.value = value }
+}
+
+private final class Service: AppServiceManaging {
+    private let storage: OSAllocatedUnfairLock<(SMAppService.Status, [String])>
+    private let fails: Bool
+
+    init(status: SMAppService.Status = .notRegistered, fails: Bool = false) {
+        storage = OSAllocatedUnfairLock(initialState: (status, []))
+        self.fails = fails
+    }
+
+    var status: SMAppService.Status { storage.withLock { $0.0 } }
+    var calls: [String] { storage.withLock { $0.1 } }
+
+    func register() throws {
+        try storage.withLock {
+            $0.1.append("register")
+            if fails { throw CocoaError(.fileWriteNoPermission) }
+            $0.0 = .enabled
+        }
+    }
+
+    func unregister() throws {
+        storage.withLock { $0.1.append("unregister"); $0.0 = .notRegistered }
+    }
+}
+
+private final class Store: ScheduleStateStore {
+    private let storage: OSAllocatedUnfairLock<(Bool, String?)>
+    init(desired: Bool) { storage = OSAllocatedUnfairLock(initialState: (desired, "previous")) }
+    var scheduleDesired: Bool {
+        get { storage.withLock { $0.0 } }
+        set { storage.withLock { $0.0 = newValue } }
+    }
+    var lastRegisteredCDHash: String? {
+        get { storage.withLock { $0.1 } }
+        set { storage.withLock { $0.1 = newValue } }
+    }
+}
+
+private struct Hash: CDHashProviding {
+    func currentCDHash() -> String? { "current" }
+}
+
+private final class Child: AppChildProcess {
+    let lines: AsyncStream<OutputLine>
+    private let output: AsyncStream<OutputLine>.Continuation
+    private let state = OSAllocatedUnfairLock(initialState: false)
+    var cancelled: Bool { state.withLock { $0 } }
+    init(finished: Bool = false) {
+        (lines, output) = AsyncStream.makeStream()
+        if finished { output.finish() }
+    }
+    func cancel() {
+        state.withLock { $0 = true }
+        output.finish()
+    }
+    func wait() async -> ProcessResult {
+        ProcessResult(exitCode: 0, terminationReason: .exit, wasCancelled: cancelled)
+    }
+}

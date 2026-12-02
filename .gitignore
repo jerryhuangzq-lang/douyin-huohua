@@ -2,3 +2,8 @@ state/
 node_modules/
 *.log
 .DS_Store
+
+# macOS app build outputs
+macos/.build/
+macos/.cache/
+macos/dist/
