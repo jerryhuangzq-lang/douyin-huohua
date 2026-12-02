@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-03 - v0.2.2
+
+- Fix: names containing a non-breaking space (U+00A0) never sent ("opened chat title mismatch"); chat titles are now compared with whitespace collapsed. Chats whose names differ only in whitespace are skipped as same-name duplicates.
+- Fix: chats with all-digit names (e.g. `2430`) were sent first regardless of their place in the list, costing a full list walk each; the scan now keeps on-screen order (the picker too).
+- App: the daily job pauses when the send list is missing, empty or set to manual — it no longer falls back to the old gray-flame rule — and the toggle can't be turned on without a saved list.
+- App: 查看名单 under the result lists failed, skipped and untried chats with the reason; each send replaces the previous result; 「跳过 0」 is hidden.
+- Picker: shows its three stages (Chrome / message list / scan) and a specific reason when the scan fails.
+
 ## 2026-12-01 - v0.2.1
 
 - Bundle `package.json` so the app’s bundled CLI can report its version. The DMG build checks that version with the bundled Node runtime in a minimal environment.
