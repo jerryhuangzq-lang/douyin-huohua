@@ -48,8 +48,7 @@ if (require.main !== module) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "huohua-test-"));
   const app = path.join(dir, "app");
   const script = path.join(app, "scripts/huohua.js");
-  fs.mkdirSync(path.dirname(script), { recursive: true });
-  fs.copyFileSync(path.resolve(__dirname, "../scripts/huohua.js"), script);
+  fs.cpSync(path.resolve(__dirname, "../scripts"), path.join(app, "scripts"), { recursive: true });
   fs.copyFileSync(path.resolve(__dirname, "../config.json"), path.join(app, "config.json"));
   const state = path.join(dir, "last-run.json");
   const browser = path.join(dir, "browser");

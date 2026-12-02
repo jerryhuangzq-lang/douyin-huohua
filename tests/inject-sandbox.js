@@ -1,0 +1,169 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+const { S, ageDays, withinPickWindow, jsStartScan } = require("../scripts/lib/chrome");
+
+function testPureFunctionsInEmptyContext() {
+  const ctx = vm.createContext({});
+  vm.runInContext(`${ageDays.toString()}\n${withinPickWindow.toString()}`, ctx);
+
+  assert.equal(vm.runInContext("withinPickWindow(5, 92)", ctx), true);
+  assert.equal(vm.runInContext("withinPickWindow(92, 92)", ctx), true);
+  assert.equal(vm.runInContext("withinPickWindow(93, 92)", ctx), false);
+  assert.equal(vm.runInContext("withinPickWindow(null, 92)", ctx), true);
+
+  assert.throws(
+    () => vm.runInContext("withinPickWindow(5)", ctx),
+    (err) => err && err.name === "TypeError" && !/PICK_DAYS/.test(err.message)
+  );
+
+  const age = vm.runInContext('ageDays("昨天 10:22", new Date(2026, 9, 19, 12, 0))', ctx);
+  assert.equal(age, 1);
+}
+
+function makeFakeRow({ name, time, avatarSrc, streakSrc, top, parentElement }) {
+  const streakImg = streakSrc
+    ? {
+        src: streakSrc,
+        matches(sel) {
+          return sel === S.streakIcon;
+        },
+      }
+    : null;
+  const avatarImg = avatarSrc
+    ? {
+        src: avatarSrc,
+        matches() {
+          return false;
+        },
+      }
+    : null;
+  const imgs = [streakImg, avatarImg].filter(Boolean);
+  const titleNode = { textContent: name };
+  const timeNode = { textContent: time };
+
+  return {
+    parentElement,
+    innerText: `${name}\n[续火花]`,
+    getBoundingClientRect() {
+      return { top };
+    },
+    querySelector(sel) {
+      if (sel === S.streakIcon) return streakImg;
+      if (sel === S.nameText) return titleNode;
+      if (sel === S.timeStr) return timeNode;
+      return null;
+    },
+    querySelectorAll(sel) {
+      return sel === "img" ? imgs : [];
+    },
+  };
+}
+
+async function testConcurrentScanLease() {
+  const scroller = {
+    scrollHeight: 1200,
+    clientHeight: 600,
+    scrollTop: 0,
+    parentElement: null,
+    getBoundingClientRect() {
+      return { top: 0 };
+    },
+  };
+  let rows = [
+    makeFakeRow({
+      name: "Alice",
+      time: "刚刚",
+      avatarSrc: "https://img/alice.png",
+      streakSrc: "https://img/gray_normal.png",
+      top: 100,
+      parentElement: scroller,
+    }),
+  ];
+
+  const document = {
+    body: {},
+    querySelector(sel) {
+      return sel === S.conversationItem ? rows[0] || null : null;
+    },
+    querySelectorAll(sel) {
+      return sel === S.conversationItem ? rows : [];
+    },
+  };
+  scroller.parentElement = document.body;
+
+  const timers = [];
+  const ctx = vm.createContext({
+    document,
+    window: {},
+    Date,
+    Math,
+    Object,
+    Array,
+    String,
+    Promise,
+    setTimeout(fn) {
+      timers.push(fn);
+      return timers.length;
+    },
+  });
+
+  const flushMicrotasks = () => new Promise((r) => setImmediate(r));
+
+  // Start scan #1
+  assert.equal(vm.runInContext(jsStartScan(true), ctx), "STARTED");
+  assert.equal(ctx.window.__huohuaScanId, 1);
+  const scan1 = ctx.window.__huohuaScan;
+  assert.equal(scan1.done, false);
+
+  // Advance scan #1 through settle()'s initial sleep(700) into sleep(350), then interrupt with scan #2.
+  timers.shift()();
+  await flushMicrotasks();
+  assert.equal(timers.length, 1);
+
+  rows = [
+    makeFakeRow({
+      name: "Bob",
+      time: "刚刚",
+      avatarSrc: "https://img/bob.png",
+      streakSrc: "https://img/normal_normal.png",
+      top: 100,
+      parentElement: scroller,
+    }),
+  ];
+  assert.equal(vm.runInContext(jsStartScan(true), ctx), "STARTED");
+  assert.equal(ctx.window.__huohuaScanId, 2);
+  const scan2 = ctx.window.__huohuaScan;
+
+  // Flush the pending timer belonging to stale scan #1; it must abort immediately without adding more timers or touching scan2.
+  const staleTimer = timers.shift();
+  staleTimer();
+  await flushMicrotasks();
+  assert.equal(scan1.done, false);
+  assert.deepEqual(Object.keys(scan1.items), []);
+  assert.deepEqual(Object.keys(scan2.items), []);
+
+  // Run scan #2's timers to completion.
+  for (let steps = 0; steps < 30 && timers.length > 0; steps++) {
+    const fn = timers.shift();
+    fn();
+    await flushMicrotasks();
+  }
+
+  assert.equal(scan2.done, true);
+  assert.equal(scan2.partial, false);
+  assert.deepEqual(Object.keys(scan2.items), ["Bob"]);
+  assert.equal(scan2.items.Bob.avatarSrc, "https://img/bob.png");
+  assert.equal(scan2.items.Bob.iconSrc, "https://img/normal_normal.png");
+  // Stale scan #1 must never have written Alice into scan #2 or marked scan1 done.
+  assert.equal(scan2.items.Alice, undefined);
+  assert.equal(scan1.done, false);
+}
+
+(async () => {
+  testPureFunctionsInEmptyContext();
+  await testConcurrentScanLease();
+  console.log("passed: empty-vm isolation, !matches(streakIcon) avatar lookup, and concurrent scanId lease cancellation");
+})();

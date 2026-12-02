@@ -19,7 +19,7 @@
     "scripts/"
   ],
   "scripts": {
-    "test": "node scripts/huohua.js --self-test && node tests/run-state.js",
+    "test": "node scripts/huohua.js --self-test && node tests/run-state.js && node tests/inject-sandbox.js && node tests/config-sync.js && node tests/install-plist.js",
     "self-test": "node scripts/huohua.js --self-test",
     "dry-run": "node scripts/huohua.js --dry-run",
     "run": "node scripts/huohua.js --run",

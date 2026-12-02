@@ -5,18 +5,18 @@
   "grayToken": "gray_normal",
   "reigniteToken": "重燃中",
   "selectors": {
-    "imEntry": "[data-e2e=\"im-entry\"]",
-    "imDialog": "[data-e2e=\"im-dialog\"]",
     "conversationItem": "[data-e2e=\"conversation-item\"]",
     "nameText": ".conversationConversationItemtitle",
     "streakIcon": "img.commonStreakicon",
     "timeStr": ".ConversationItemTagNextToTitletimeStr",
+    "searchInput": "input[placeholder=\"搜索\"]",
+    "searchCancelButton": ".searchSearchInputsearch_cancel",
+    "chatBackButton": "[data-stack-layer=\"chat\"] .StackLayoutStackTitleBarbackBtn",
     "editor": "[data-e2e=\"msg-input\"] [contenteditable=\"true\"]",
     "emojiButton": ".messageMsgInputiconAction",
     "emojiPanel": ".componentsemojiemojiPanel",
     "emojiItemDesc": ".emojiEmojiItememojiItemDesc",
     "emojiItem": ".emojiEmojiItememojiItem",
-    "sendButton": ".e2e-send-msg-btn",
-    "emojiMsg": ".MessageItemEmojiemojiBox"
+    "emojiItemImage": ".emojiEmojiItemimgBox"
   }
 }

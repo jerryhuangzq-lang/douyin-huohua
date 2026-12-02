@@ -7,6 +7,11 @@ on run argv
     on error
       return "__NO_WINDOW__"
     end try
+    try
+      set frontTab to active tab of front window
+      set frontURL to URL of frontTab as text
+      if frontURL contains needle then return execute frontTab javascript js
+    end try
     repeat with w in windows
       repeat with t in tabs of w
         set tabURL to ""
