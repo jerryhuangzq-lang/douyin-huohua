@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-01 - v0.2.1
+
+- Bundle `package.json` so the app’s bundled CLI can report its version. The DMG build checks that version with the bundled Node runtime in a minimal environment.
+- Clarify the macOS download, installation, first-run picker, and daily schedule instructions.
+
 ## 2026-12-01 - v0.2.0: native macOS app
 
 - New `DouyinHuohua.app` (Apple silicon, macOS 13+) with Node v22.23.5 built in: pick friends, send now, daily toggle, Chinese diagnostics with a link to System Settings, run log, and a drawn three-step guide for Chrome's 「允许 Apple 事件中的 JavaScript」.

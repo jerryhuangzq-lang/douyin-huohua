@@ -61,6 +61,7 @@ chmod 755 "$contents/MacOS/DouyinHuohua"
 cp "$node_path" "$contents/Helpers/node"
 cp "$macos_dir/Resources/$agent" "$contents/Library/LaunchAgents/$agent"
 cp "$repo_dir/config.json" "$contents/Resources/core/"
+cp "$repo_dir/package.json" "$contents/Resources/core/"
 cp -R "$repo_dir/scripts" "$contents/Resources/core/"
 cp "$macos_dir/Resources/AppIcon.icns" "$contents/Resources/AppIcon.icns"
 
@@ -82,6 +83,11 @@ else
 fi
 codesign --verify --deep --strict --verbose=2 "$app"
 codesign -dv "$contents/Helpers/node"
+
+bundled_version="$(env -i PATH=/usr/bin:/bin "$contents/Helpers/node" "$contents/Resources/core/scripts/huohua.js" --version)" \
+  || die "Bundled huohua.js --version check failed."
+[[ "$bundled_version" == "$version" ]] \
+  || die "Bundled huohua.js version check failed: expected $version, got $bundled_version"
 
 ln -s /Applications "$image/Applications"
 dmg="DouyinHuohua-$arch.dmg"
