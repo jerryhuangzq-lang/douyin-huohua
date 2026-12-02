@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 
-const { S, ageDays, withinPickWindow, jsStartScan } = require("../scripts/lib/chrome");
+const { S, ageDays, withinPickWindow, jsStartScan, JS_SCAN_RESULT } = require("../scripts/lib/chrome");
 
 function testPureFunctionsInEmptyContext() {
   const ctx = vm.createContext({});
@@ -132,6 +132,9 @@ async function testConcurrentScanLease() {
       top: 100,
       parentElement: scroller,
     }),
+    // Numeric names would jump ahead of "Bob" if the result kept plain-object key order.
+    makeFakeRow({ name: "4422", time: "刚刚", avatarSrc: "https://img/a.png", top: 170, parentElement: scroller }),
+    makeFakeRow({ name: "2430", time: "刚刚", avatarSrc: "https://img/b.png", top: 240, parentElement: scroller }),
   ];
   assert.equal(vm.runInContext(jsStartScan(true), ctx), "STARTED");
   assert.equal(ctx.window.__huohuaScanId, 2);
@@ -154,7 +157,9 @@ async function testConcurrentScanLease() {
 
   assert.equal(scan2.done, true);
   assert.equal(scan2.partial, false);
-  assert.deepEqual(Object.keys(scan2.items), ["Bob"]);
+  assert.deepEqual(Object.keys(scan2.items).sort(), ["2430", "4422", "Bob"]);
+  const result = JSON.parse(vm.runInContext(JS_SCAN_RESULT, ctx));
+  assert.deepEqual(result.items.map((item) => item.name), ["Bob", "4422", "2430"]);
   assert.equal(scan2.items.Bob.avatarSrc, "https://img/bob.png");
   assert.equal(scan2.items.Bob.iconSrc, "https://img/normal_normal.png");
   // Stale scan #1 must never have written Alice into scan #2 or marked scan1 done.
@@ -165,5 +170,5 @@ async function testConcurrentScanLease() {
 (async () => {
   testPureFunctionsInEmptyContext();
   await testConcurrentScanLease();
-  console.log("passed: empty-vm isolation, !matches(streakIcon) avatar lookup, and concurrent scanId lease cancellation");
+  console.log("passed: empty-vm isolation, !matches(streakIcon) avatar lookup, and concurrent scanId lease cancellation, list-order scan result");
 })();

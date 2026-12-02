@@ -23,7 +23,7 @@ if (require.main !== module) {
       return "CLICKED";
     }
     if (js.includes("return 'STARTED'")) return process.env.SCAN_REFUSED ? "NO_ITEMS" : "STARTED";
-    if (js.includes("Object.values(scan.items)")) {
+    if (js === require("../scripts/lib/chrome").JS_SCAN_RESULT) {
       if (process.env.REMOVE_LIST_DURING_SCAN) fs.unlinkSync(path.join(dir, "list.json"));
       return JSON.stringify({
         items: [{ name: "Sample", avatarSrc: "", text: "", iconSrc: "" }],

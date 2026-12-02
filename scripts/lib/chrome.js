@@ -108,7 +108,7 @@ function jsStartScan(full = false) {
     if(!sc)return 'NO_SCROLLER';
     const id=(window.__huohuaScanId=(window.__huohuaScanId||0)+1);
     const stale=()=>window.__huohuaScanId!==id;
-    const scan=(window.__huohuaScan={items:Object.create(null),done:false,partial:false,ambiguous:Object.create(null),slots:Object.create(null)});
+    const scan=(window.__huohuaScan={items:Object.create(null),order:[],done:false,partial:false,ambiguous:Object.create(null),slots:Object.create(null)});
     const withinPickWindow=${withinPickWindow.toString()};
     const ageDays=${ageDays.toString()};
     const cutoff=${full ? PICK_DAYS : OLD_DAYS};
@@ -135,10 +135,11 @@ function jsStartScan(full = false) {
         if(ys.length>1)scan.ambiguous[name]=true;
         const age=ageDays(it.querySelector(S.timeStr)?.textContent);
         if(${full}&&!withinPickWindow(age,cutoff))return;
-        // Keyed by name alone: a late-loading avatar must not turn one chat into two items.
+        // Keyed by name alone (order keeps list position: numeric names would sort first as object keys): a late-loading avatar must not turn one chat into two items.
         // Real same-name chats are caught by the offset check above.
         const key=name;
         const prev=scan.items[key];
+        if(!prev)scan.order.push(key);
         if(prev&&prev.iconSrc&&!icon)return;
         scan.items[key]={name,text:it.innerText||'',preview:lines[lines.length-1]||'',iconSrc:icon?icon.src:'',avatarSrc:av?av.src:'',age};
       });
@@ -207,6 +208,8 @@ function jsStartScan(full = false) {
   })()`;
 }
 
+const JS_SCAN_RESULT = `(function(){const scan=window.__huohuaScan;return JSON.stringify({items:scan.order.map(k=>scan.items[k]),partial:scan.partial,ambiguous:Object.keys(scan.ambiguous)})})()`;
+
 async function scanAll(full = false) {
   await returnToList();
   const started = runJs(jsStartScan(full));
@@ -218,9 +221,7 @@ async function scanAll(full = false) {
     500
   );
   if (!done) throw new Error("conversation list scan timed out");
-  const raw = runJs(
-    `(function(){const scan=window.__huohuaScan;return JSON.stringify({items:Object.values(scan.items),partial:scan.partial,ambiguous:Object.keys(scan.ambiguous)})})()`
-  );
+  const raw = runJs(JS_SCAN_RESULT);
   const scan = JSON.parse(raw);
   runJs(SCROLL_LIST_TOP);
   return scan;
@@ -508,6 +509,7 @@ async function sendToInner(target, state) {
 }
 
 module.exports = {
+  JS_SCAN_RESULT,
   CFG,
   S,
   AS_SCRIPT,
