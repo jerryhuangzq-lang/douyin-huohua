@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-04 - v0.2.3
+
+- Picker opens on the saved list and scans the last 92 days only when 刷新会话 is clicked; re-added friends with a same-name chat are disabled, and saving from the cached view drops unchecked friends.
+- Faster sends: when every chat due today already has a verified avatar, the 92-day scan is skipped and chats are opened by name + avatar; otherwise the full scan runs and new avatars are written back to the list.
+- App: choose the daily send time in Beijing time (default restorable); the background job sends at most once per Beijing day after that time.
+- Not yet verified on a real Chrome run or a real background trigger.
+
 ## 2026-12-03 - v0.2.2
 
 - Fix: names containing a non-breaking space (U+00A0) never sent ("opened chat title mismatch"); chat titles are now compared with whitespace collapsed. Chats whose names differ only in whitespace are skipped as same-name duplicates.
