@@ -129,6 +129,26 @@ function dayKey(d = new Date()) {
   }).format(d);
 }
 
+function isScheduledTimeDue(now = new Date()) {
+  let exactTime;
+  try {
+    exactTime = fs.readFileSync(path.join(STATE_DIR, "schedule-time"), "utf8").trim();
+  } catch (error) {
+    if (error.code === "ENOENT") return true;
+    throw error;
+  }
+  if (!/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(exactTime)) {
+    throw new Error("Invalid Beijing scheduled time");
+  }
+  const beijingTime = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Shanghai",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(now);
+  return beijingTime >= exactTime;
+}
+
 function today() {
   return dayKey();
 }
@@ -195,7 +215,14 @@ function takeScheduledSlot(state) {
 
 function parseList(list) {
   if (!Array.isArray(list?.names) || list.names.some((name) => typeof name !== "string" || !name.trim())) return null;
-  return { names: new Set(list.names), scheduled: list.scheduled === true };
+  const names = new Set(list.names);
+  const identities = list.identities && !Array.isArray(list.identities) && typeof list.identities === "object"
+    ? new Map([...names].map((name) => {
+        const avatar = Object.hasOwn(list.identities, name) ? list.identities[name] : null;
+        return [name, isNonEmptyString(avatar) ? avatar : null];
+      }))
+    : undefined;
+  return { names, scheduled: list.scheduled === true, identities };
 }
 
 function loadList() {
@@ -206,8 +233,13 @@ function loadList() {
   }
 }
 
-function saveList(names, scheduled) {
-  writeJson(LIST_FILE, { updated: new Date().toISOString(), names: [...names], scheduled });
+function saveList(names, scheduled, identities) {
+  writeJson(LIST_FILE, {
+    updated: new Date().toISOString(),
+    names: [...names],
+    scheduled,
+    identities: identities && Object.fromEntries(identities),
+  });
 }
 
 module.exports = {
@@ -235,6 +267,7 @@ module.exports = {
   saveState,
   clearPending,
   takeScheduledSlot,
+  isScheduledTimeDue,
   parseList,
   loadList,
   saveList,

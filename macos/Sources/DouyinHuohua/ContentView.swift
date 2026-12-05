@@ -8,6 +8,8 @@ struct ContentView: View {
     @ObservedObject var model: AppModel
     @State private var showChromeGuide = false
     @State private var detailsExpanded = false
+    @State private var dailySendTime: Date?
+    @State private var timeSaveError = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -21,6 +23,7 @@ struct ContentView: View {
         .frame(width: 420)
         .task {
             model.refreshFriendList()
+            dailySendTime = DailySendTime.load()
             model.refreshOnLaunch()
             #if DEBUG
             model.showDiagnosticPreview()
@@ -34,6 +37,7 @@ struct ContentView: View {
             if phase == .active {
                 model.updateScheduleStatus()
                 model.refreshFriendList()
+                dailySendTime = DailySendTime.load()
             }
         }
         .onChange(of: model.lastDetails) { _ in
@@ -244,6 +248,24 @@ struct ContentView: View {
         .toggleStyle(.switch)
         .disabled(model.busy)
 
+        if let time = dailySendTime {
+            DatePicker("发送时间（北京时间）", selection: Binding(
+                get: { time },
+                set: { saveDailySendTime($0) }
+            ), displayedComponents: .hourAndMinute)
+            .environment(\.calendar, DailySendTime.calendar)
+            .environment(\.timeZone, DailySendTime.calendar.timeZone)
+            .disabled(model.busy)
+            Button("恢复默认发送时间") { saveDailySendTime(nil) }
+                .disabled(model.busy)
+        } else {
+            Button("设定发送时间（北京时间）") { saveDailySendTime(DailySendTime.defaultValue) }
+                .disabled(model.busy)
+        }
+        if timeSaveError {
+            Text("发送时间未保存，请重试").foregroundStyle(.red)
+        }
+
         if model.needsApproval {
             VStack(alignment: .leading, spacing: 6) {
                 Text("请在登录项中允许后台运行")
@@ -269,6 +291,16 @@ struct ContentView: View {
         }
         if let warning = model.refreshWarning {
             Text(warning).foregroundStyle(.orange)
+        }
+    }
+
+    private func saveDailySendTime(_ date: Date?) {
+        do {
+            try DailySendTime.save(date)
+            dailySendTime = date
+            timeSaveError = false
+        } catch {
+            timeSaveError = true
         }
     }
 

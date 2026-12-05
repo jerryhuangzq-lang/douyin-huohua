@@ -6,10 +6,19 @@ const os = require("node:os");
 const path = require("node:path");
 const cp = require("node:child_process");
 
+if (process.env.BEIJING_TEST_TIME) {
+  const RealDate = Date;
+  global.Date = class extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [process.env.BEIJING_TEST_TIME])); }
+    static now() { return new RealDate(process.env.BEIJING_TEST_TIME).valueOf(); }
+  };
+}
+
 // The CLI runs in a child process with this file preloaded. Only lockf is real.
 if (require.main !== module) {
   const exec = cp.execFileSync;
   const dir = process.env.HUOHUA_HOME;
+  let currentChat = "Sample";
   cp.execFileSync = (cmd, args, options) => {
     if (cmd === "/usr/bin/lockf") return exec(cmd, args, options);
     if (cmd !== "osascript") throw new Error("Unexpected external command: " + cmd);
@@ -23,19 +32,32 @@ if (require.main !== module) {
       if (process.env.STOP_AT_CLICK) process.exit(9);
       return "CLICKED";
     }
-    if (js.includes("return 'STARTED'")) return process.env.SCAN_REFUSED ? "NO_ITEMS" : "STARTED";
+    if (js.includes("return 'STARTED'")) {
+      fs.appendFileSync(path.join(dir, "scans"), "scan\n");
+      return process.env.SCAN_REFUSED ? "NO_ITEMS" : "STARTED";
+    }
     if (js === require("../scripts/lib/chrome").JS_SCAN_RESULT) {
       if (process.env.REMOVE_LIST_DURING_SCAN) fs.unlinkSync(path.join(dir, "list.json"));
-      const items = [{ name: "Sample", avatarSrc: "", text: "", iconSrc: "" }];
+      const items = process.env.HIDE_SAMPLE
+        ? []
+        : [{ name: "Sample", avatarSrc: process.env.SAMPLE_AVATAR || "", text: "", iconSrc: "" }];
+      if (process.env.OLD_FRIEND_AVATAR !== undefined) {
+        items.push({ name: "OldFriend", avatarSrc: process.env.OLD_FRIEND_AVATAR, text: "", iconSrc: "" });
+      }
       if (process.env.EXTRA_DUP) items.unshift({ name: "Dup", avatarSrc: "", text: "", iconSrc: "" });
       const ambiguous = [];
       if (process.env.DUPLICATE) ambiguous.push("Sample");
       if (process.env.EXTRA_DUP) ambiguous.push("Dup");
       return JSON.stringify({ items, partial: false, ambiguous });
     }
-    if (js.includes("matches.length!==1")) return "CLICKED";
-    if (js.includes("[document.title,")) return '["Sample",true]';
-    if (js.includes("return document.title")) return "Sample";
+    if (js.includes("matches.length!==1")) {
+      if (process.env.AVATAR_CHANGED && js.includes('const AVATAR="https://example.invalid/fixture.png"')) return "AVATAR_MISMATCH";
+      const match = js.match(/const NAME=([^\n;]+);/);
+      if (match) currentChat = JSON.parse(match[1]);
+      return "CLICKED";
+    }
+    if (js.includes("[document.title,")) return JSON.stringify([currentChat, true]);
+    if (js.includes("return document.title")) return currentChat;
     if (js.includes("document.hasFocus()")) return "Y";
     if (js.includes("?'YES':'NO'")) return "YES";
     return "OK";
@@ -105,6 +127,14 @@ if (require.main !== module) {
       assert.equal(fs.readFileSync(state, "utf8"), before);
     }
     fs.writeFileSync(path.join(dir, "list.json"), JSON.stringify({ names: ["Sample"], scheduled: true }));
+    const scheduleTime = path.join(dir, "schedule-time");
+    fs.writeFileSync(scheduleTime, "23:59");
+    const tooEarly = status(appScheduled, 0, { BEIJING_TEST_TIME: "2026-12-04T15:58:00Z" });
+    assert.equal(tooEarly.stdout, "");
+    assert.equal(fs.existsSync(browser), false);
+    assert.equal(fs.readFileSync(state, "utf8"), before);
+    fs.unlinkSync(scheduleTime);
+
     const fd = fs.openSync(path.join(dir, "run.lock"), "a");
     try {
       cp.execFileSync("/usr/bin/lockf", ["-t", "0", "3"], { stdio: ["ignore", "ignore", "ignore", fd] });
@@ -168,6 +198,84 @@ if (require.main !== module) {
     status(appScheduled, 2, { REMOVE_LIST_DURING_SCAN: "1" });
     assert.equal(fs.existsSync(list), false);
     assert.equal(fs.readFileSync(clicks, "utf8"), "click\nclick\n");
+    const avatar = "https://example.invalid/fixture.png";
+    fs.writeFileSync(list, JSON.stringify({ names: ["Sample"], scheduled: true }));
+    fs.writeFileSync(state, JSON.stringify({ date: "2020-01-01", sent: {} }));
+    status(["--run"], 0, { SAMPLE_AVATAR: avatar });
+    assert.equal(JSON.parse(fs.readFileSync(list)).identities.Sample, avatar);
+    const scans = fs.readFileSync(path.join(dir, "scans"), "utf8");
+    const previousClicks = fs.readFileSync(clicks, "utf8");
+    fs.writeFileSync(state, JSON.stringify({ date: "2020-01-01", sent: {} }));
+    const changed = status(["--run"], 1, { AVATAR_CHANGED: "1", SCAN_REFUSED: "1" });
+    assert.match(changed.stdout, /refresh the saved list/);
+    assert.equal(fs.readFileSync(clicks, "utf8"), previousClicks);
+    assert.equal(fs.readFileSync(path.join(dir, "scans"), "utf8"), scans);
+
+    fs.writeFileSync(scheduleTime, "23:59");
+    const atTime = { BEIJING_TEST_TIME: "2026-12-04T15:59:00Z", SCAN_REFUSED: "1" };
+    status(appScheduled, 0, atTime);
+    assert.equal(fs.readFileSync(clicks, "utf8"), previousClicks + "click\n");
+    assert.equal(JSON.parse(fs.readFileSync(state)).date, "2026-12-04");
+    status(appScheduled, 0, atTime);
+    status(appScheduled, 0, { BEIJING_TEST_TIME: "2026-12-04T16:00:00Z" });
+    assert.equal(fs.readFileSync(clicks, "utf8"), previousClicks + "click\n");
+    assert.equal(fs.readFileSync(path.join(dir, "scans"), "utf8"), scans);
+    fs.unlinkSync(scheduleTime);
+
+    // 1. Legacy list with unseen friend must not persist all-null identities or skip next day.
+    fs.writeFileSync(list, JSON.stringify({ names: ["OldFriend"], scheduled: true }));
+    fs.writeFileSync(state, JSON.stringify({ date: "2020-01-01", sent: {} }));
+    const clicksBeforeLegacy = fs.readFileSync(clicks, "utf8");
+    const legacyRun1 = status(["--run"], 0, { SAMPLE_AVATAR: avatar });
+    assert.deepEqual(parseRunDetails(legacyRun1.stdout), { failed: [], skipped: [], untried: [] });
+    assert.equal(fs.readFileSync(clicks, "utf8"), clicksBeforeLegacy + "click\n");
+    assert.equal(JSON.parse(fs.readFileSync(list)).identities, undefined);
+    assert.ok(JSON.parse(fs.readFileSync(state)).sent["OldFriend|"]);
+
+    fs.writeFileSync(state, JSON.stringify({ date: "2020-01-02", sent: {} }));
+    const legacyRun2 = status(["--run"], 0, { SAMPLE_AVATAR: avatar });
+    assert.deepEqual(parseRunDetails(legacyRun2.stdout), { failed: [], skipped: [], untried: [] });
+    assert.equal(legacyRun2.stdout.includes("refresh_list"), false);
+    assert.equal(fs.readFileSync(clicks, "utf8"), clicksBeforeLegacy + "click\nclick\n");
+    assert.equal(JSON.parse(fs.readFileSync(list)).identities, undefined);
+    assert.ok(JSON.parse(fs.readFileSync(state)).sent["OldFriend|"]);
+
+    // 2. Mixed identities fall back to scan, send to null-identity targets, preserve known avatars,
+    // and backfill newly seen avatars so subsequent runs skip scanning.
+    const oldFriendAvatar = "https://example.invalid/old-friend.png";
+    fs.writeFileSync(list, JSON.stringify({
+      names: ["Sample", "OldFriend"],
+      scheduled: true,
+      identities: { Sample: avatar, OldFriend: null },
+    }));
+    fs.writeFileSync(state, JSON.stringify({ date: "2020-01-01", sent: {} }));
+    const clicksBeforeMixed = fs.readFileSync(clicks, "utf8");
+    const scansBeforeMixed = fs.readFileSync(path.join(dir, "scans"), "utf8");
+    const mixedRun1 = status(["--run"], 0, { SAMPLE_AVATAR: avatar });
+    assert.deepEqual(parseRunDetails(mixedRun1.stdout), { failed: [], skipped: [], untried: [] });
+    assert.equal(fs.readFileSync(clicks, "utf8"), clicksBeforeMixed + "click\nclick\n");
+    assert.equal(fs.readFileSync(path.join(dir, "scans"), "utf8"), scansBeforeMixed + "scan\n");
+    assert.deepEqual(JSON.parse(fs.readFileSync(list)).identities, { Sample: avatar, OldFriend: null });
+    assert.ok(JSON.parse(fs.readFileSync(state)).sent["OldFriend|"]);
+
+    fs.writeFileSync(state, JSON.stringify({ date: "2020-01-02", sent: {} }));
+    const mixedRun2 = status(["--run"], 0, { HIDE_SAMPLE: "1", OLD_FRIEND_AVATAR: oldFriendAvatar });
+    assert.deepEqual(parseRunDetails(mixedRun2.stdout), { failed: [], skipped: [], untried: [] });
+    assert.equal(fs.readFileSync(clicks, "utf8"), clicksBeforeMixed + "click\n".repeat(4));
+    const scansAfterBackfill = fs.readFileSync(path.join(dir, "scans"), "utf8");
+    assert.equal(scansAfterBackfill, scansBeforeMixed + "scan\nscan\n");
+    assert.deepEqual(JSON.parse(fs.readFileSync(list)).identities, { Sample: avatar, OldFriend: oldFriendAvatar });
+
+    fs.writeFileSync(state, JSON.stringify({ date: "2020-01-03", sent: {} }));
+    const mixedRun3 = status(["--run"], 0, { SCAN_REFUSED: "1" });
+    assert.deepEqual(parseRunDetails(mixedRun3.stdout), { failed: [], skipped: [], untried: [] });
+    assert.equal(fs.readFileSync(clicks, "utf8"), clicksBeforeMixed + "click\n".repeat(6));
+    assert.equal(fs.readFileSync(path.join(dir, "scans"), "utf8"), scansAfterBackfill);
+    const mixedRun3Sent = JSON.parse(fs.readFileSync(state)).sent;
+    assert.ok(mixedRun3Sent[`Sample|${avatar}`]);
+    assert.ok(mixedRun3Sent[`OldFriend|${oldFriendAvatar}`]);
+
+    console.log("passed: cached identity reuse and mismatch, unseen legacy fallback, mixed identity backfill, Beijing time gate, no duplicate send, Beijing midnight");
     console.log("passed: App schedule guards, skipped-run summary, corrupt state, interrupted write, overlapping runs, duplicate names, interrupted click, same-day retry and day rollover");
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }

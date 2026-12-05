@@ -6,6 +6,21 @@ import XCTest
 @testable import DouyinHuohua
 
 final class AppModelTests: XCTestCase {
+    func testDailyTimeRoundTripsAsBeijingWallClock() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let date = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-04T16:05:00Z"))
+        XCTAssertNil(DailySendTime.load(in: directory))
+        try DailySendTime.save(date, in: directory)
+        let path = directory.appendingPathComponent("schedule-time")
+        XCTAssertEqual(try String(contentsOf: path, encoding: .utf8), "00:05")
+        let restored = try XCTUnwrap(DailySendTime.load(in: directory))
+        XCTAssertEqual(DailySendTime.calendar.component(.hour, from: restored), 0)
+        XCTAssertEqual(DailySendTime.calendar.component(.minute, from: restored), 5)
+        try DailySendTime.save(nil, in: directory)
+        XCTAssertNil(DailySendTime.load(in: directory))
+    }
+
     @MainActor
     func testInstallGatePrecedesLegacyRemoval() {
         let model = model(installed: false, legacy: { XCTFail("Install location must be checked first"); return [] })
@@ -243,6 +258,15 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(RunDetails.localizedReason("sent_today"), "今天已发过")
         XCTAssertEqual(RunDetails.localizedReason("pending"), "上次结果待核实")
         XCTAssertEqual(RunDetails.localizedReason("duplicate"), "有同名会话")
+        XCTAssertEqual(RunDetails.localizedReason("refresh_list"), "无法核对身份，请刷新会话")
+        XCTAssertEqual(
+            RunDetails.localizedReason("Saved conversation identity no longer matches; refresh the saved list"),
+            "无法核对身份，请刷新会话"
+        )
+        XCTAssertEqual(
+            RunDetails.localizedReason("Conversation name is ambiguous; refresh the saved list"),
+            "无法核对身份，请刷新会话"
+        )
         XCTAssertEqual(RunDetails.localizedReason("emoji item: NO_ITEM"), "emoji item: NO_ITEM")
     }
 

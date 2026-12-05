@@ -4,14 +4,17 @@ struct FriendList: Decodable, Equatable {
     let names: [String]
     let scheduled: Bool?
 
-    static func load() -> Self? {
+    static var directory: URL {
         let override = ProcessInfo.processInfo.environment["HUOHUA_HOME"]
-        let directory = if let override, !override.isEmpty {
+        return if let override, !override.isEmpty {
             URL(fileURLWithPath: override, isDirectory: true)
         } else {
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".douyin-huohua", isDirectory: true)
         }
-        return read(at: directory.appendingPathComponent("list.json"))
+    }
+
+    static func load() -> Self? {
+        read(at: directory.appendingPathComponent("list.json"))
     }
 
     static func read(at url: URL) -> Self? {
@@ -82,8 +85,10 @@ struct RunDetails: Codable, Equatable, Sendable {
         case "sent_today": "今天已发过"
         case "pending": "上次结果待核实"
         case "duplicate": "有同名会话"
+        case "refresh_list": "无法核对身份，请刷新会话"
         default:
-            if raw.contains("page has no focus") { "Chrome 不在前台" }
+            if raw.contains("refresh the saved list") { "无法核对身份，请刷新会话" }
+            else if raw.contains("page has no focus") { "Chrome 不在前台" }
             else if raw.contains("title mismatch") { "打开的会话对不上" }
             else if raw.contains("not found in the chat list") { "列表里没找到" }
             else if raw.contains("chat editor did not appear") { "聊天输入框没出现" }

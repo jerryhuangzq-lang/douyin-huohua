@@ -138,6 +138,17 @@ public enum ErrorAdvisor {
                     settingsURL: nil
                 )
             }
+
+            if output.localizedCaseInsensitiveContains("Invalid Beijing scheduled time") {
+                return Advice(
+                    title: "定时发送时间文件格式无效",
+                    steps: [
+                        "在主窗口重新设定发送时间（北京时间），或点击「恢复默认发送时间」。",
+                        "若仍报错，可删除 ~/.douyin-huohua/schedule-time 后重试。",
+                    ],
+                    settingsURL: nil
+                )
+            }
         }
 
         return nil

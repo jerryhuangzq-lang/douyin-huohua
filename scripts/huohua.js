@@ -20,6 +20,7 @@ const {
   saveState,
   clearPending,
   takeScheduledSlot,
+  isScheduledTimeDue,
   parseList,
   loadList,
   saveList,
@@ -35,6 +36,8 @@ const {
   ageDays,
   withinPickWindow,
   ensureReady,
+  ensureMessagesReady,
+  returnToList,
   normalizeTitle,
   titleMatches,
   focusTabByUrl,
@@ -100,7 +103,8 @@ function flameLabel(item) {
 async function pick() {
   if (!process.stdin.isTTY) throw new Error("The picker requires an interactive terminal");
   const scan = await withRunLock(() => ensureReady(true));
-  const { rows, partial, preserved, scheduled: initialMode } = pickerModel(scan, loadList());
+  const preferences = loadList();
+  const { rows, partial, preserved, scheduled: initialMode } = pickerModel(scan, preferences);
   if (partial) console.log("扫描达到 5 分钟上限。未扫到的选择会保留。");
   let scheduled = initialMode;
   const picked = rows.map((row) => row.checked);
@@ -142,7 +146,7 @@ async function pick() {
     rl.close();
   }
   const names = new Set([...rows.filter((_, i) => picked[i]).map((row) => row.name), ...preserved]);
-  saveList(names, scheduled);
+  await withRunLock(() => saveList(names, scheduled, identitiesForSelection(names, scan, preferences?.identities)));
   console.log(`已保存 ${names.size} 个会话，发送模式：${scheduled ? "定时" : "手动"}`);
 }
 
@@ -170,6 +174,27 @@ function pickerModel({ items, partial, ambiguous }, preferences) {
   const seen = new Set(items.map(({ name }) => name));
   const preserved = partial && saved ? [...saved].filter((name) => !seen.has(name) && !duplicates.has(name)) : [];
   return { rows, partial, preserved, scheduled: preferences?.scheduled ?? false };
+}
+
+function identitiesForSelection(names, scan, previous) {
+  const duplicates = ambiguousNames(scan.items, scan.ambiguous);
+  const avatars = new Map(scan.items.map(({ name, avatarSrc }) => [name, avatarSrc]));
+  return new Map([...names].map((name) => {
+    if (duplicates.has(name)) return [name, null];
+    const avatar = scan.partial
+      ? previous?.get(name)
+      : (avatars.has(name) ? avatars.get(name) : previous?.get(name));
+    return [name, avatar || null];
+  }));
+}
+
+function savedPickerModel(preferences) {
+  return {
+    rows: [...preferences.names].map((name) => ({ name, flame: "已保存", checked: true })),
+    preserved: [],
+    scheduled: preferences.scheduled,
+    cached: true,
+  };
 }
 
 function pickerSelection(payload, { rows, preserved }) {
@@ -208,7 +233,8 @@ async function pickUi(fromApp = false) {
   let idle;
   let port;
   let url;
-  let scan;
+  let selection;
+  let scanning = false;
   let stage = "chrome";
   let committed = false;
 
@@ -228,7 +254,8 @@ async function pickUi(fromApp = false) {
 
     async function handle() {
       const pageRequest = req.method === "GET" && req.url === "/";
-      const scanRequest = req.method === "GET" && req.url === "/scan";
+      const refreshRequest = req.method === "GET" && req.url === "/scan?refresh=1";
+      const scanRequest = refreshRequest || (req.method === "GET" && req.url === "/scan");
       const progressRequest = req.method === "GET" && req.url === "/scan-status";
       const saveRequest = req.method === "POST" && req.url === "/save";
       const request = {
@@ -246,29 +273,49 @@ async function pickUi(fromApp = false) {
       if (pageRequest) return reply(200, page, true);
       if (progressRequest) return reply(200, { stage });
       if (scanRequest) {
-        scan ??= withRunLock(async () => {
-          const result = await ensureReady(true, (current) => { stage = current; });
-          const model = pickerModel(result, loadList());
+        const saved = loadList();
+        if (!refreshRequest && selection) return reply(200, selection.model);
+        if (!refreshRequest && saved) {
+          selection = { model: savedPickerModel(saved), identities: saved.identities };
+          return reply(200, selection.model);
+        }
+        if (scanning || committed) return reply(409, { error: "扫描或保存正在进行。" });
+        scanning = true;
+        stage = "chrome";
+        try {
+          const result = await withRunLock(() => ensureReady(true, (current) => { stage = current; }));
+          const preferences = loadList();
+          const model = pickerModel(result, preferences);
+          const duplicates = ambiguousNames(result.items, result.ambiguous);
+          const represented = new Set(model.rows.map(({ name }) => name));
+          for (const name of preferences?.names ?? []) {
+            if (!represented.has(name)) {
+              model.rows.push(
+                duplicates.has(name)
+                  ? { name, flame: "本次未扫到", disabled: true, checked: false }
+                  : { name, flame: "本次未扫到", checked: true }
+              );
+            }
+          }
+          model.preserved = [];
+          selection = { model, result, identities: preferences?.identities };
           if (server.listening) {
             try {
               focusTabByUrl(url);
             } catch (_) {}
           }
-          return model;
-        }).catch((error) => {
-          scan = undefined; // let a page reload retry instead of replaying the failure
-          throw error;
-        });
-        try {
-          return reply(200, await scan);
+          return reply(200, model);
         } catch (error) {
           console.error(`Picker: ${error.message}`);
           return reply(500, { error: pickerScanError(error, stage) });
+        } finally {
+          scanning = false;
         }
       }
 
       if (req.headers["content-type"] !== "application/json") return reply(415, { error: "Expected application/json" });
-      if (!scan || committed) return reply(409, { error: "Picker unavailable" });
+      if (!selection || scanning || committed) return reply(409, { error: "Picker unavailable" });
+      const currentSelection = selection;
       if (Number(req.headers["content-length"]) > maxBodyBytes) return reply(413, { error: "Request too large" });
       const chunks = [];
       let size = 0;
@@ -283,11 +330,18 @@ async function pickUi(fromApp = false) {
       } catch (_) {
         return reply(400, { error: "Invalid JSON" });
       }
-      const names = pickerSelection(payload, await scan);
-      if (committed) return reply(409, { error: "Picker unavailable" });
+      const names = pickerSelection(payload, currentSelection.model);
+      if (committed || scanning || selection !== currentSelection) return reply(409, { error: "Picker unavailable" });
       if (!names) return reply(400, { error: "Invalid selection" });
-      saveList(names, payload.scheduled);
-      committed = true;
+      const { result, identities } = currentSelection;
+      const verified = result
+        ? identitiesForSelection(names, result, identities)
+        : identities && new Map([...names].map((name) => [name, identities.get(name) ?? null]));
+      await withRunLock(() => {
+        if (committed) throw new Error("Picker unavailable");
+        saveList(names, payload.scheduled, verified);
+        committed = true;
+      });
       res.once("finish", () => {
         server.close();
         for (const socket of sockets) if (socket !== req.socket) socket.destroy();
@@ -464,7 +518,55 @@ function selfTest() {
   eq([applyPickInput(p, "a"), p], [true, [true, true, true, true]], "all");
   eq([applyPickInput(p, "n"), p], [true, [false, false, false, false]], "none");
   eq([applyPickInput(p, "5"), applyPickInput(p, "0"), applyPickInput(p, "x"), p], [false, false, false, [false, false, false, false]], "bad input ignored");
-  console.log(`self-test passed (${cases.length} classification + 4 state + 2 day-key + ${ages.length} age + ${titles.length} title + 2 scheduled-slot + 14 list, mode and cutoff + 11 picker and legacy schedule cases)`);
+  const prevIdentities = new Map([
+    ["seen", "https://img/old-seen.png"],
+    ["unseen", "https://img/old-unseen.png"],
+    ["dup", "https://img/old-dup.png"],
+  ]);
+  eq(
+    Object.fromEntries(identitiesForSelection(
+      new Set(["seen", "unseen", "dup", "fresh"]),
+      {
+        items: [
+          { name: "seen", avatarSrc: "https://img/new-seen.png" },
+          { name: "dup", avatarSrc: "https://img/dup.png" },
+          { name: "fresh", avatarSrc: "https://img/fresh.png" },
+        ],
+        partial: false,
+        ambiguous: ["dup"],
+      },
+      prevIdentities
+    )),
+    {
+      seen: "https://img/new-seen.png",
+      unseen: "https://img/old-unseen.png",
+      dup: null,
+      fresh: "https://img/fresh.png",
+    },
+    "complete scan updates seen, preserves unseen, and clears ambiguous identities"
+  );
+  eq(
+    Object.fromEntries(identitiesForSelection(
+      new Set(["seen", "unseen", "dup", "fresh"]),
+      {
+        items: [
+          { name: "seen", avatarSrc: "https://img/new-seen.png" },
+          { name: "fresh", avatarSrc: "https://img/fresh.png" },
+        ],
+        partial: true,
+        ambiguous: ["dup"],
+      },
+      prevIdentities
+    )),
+    {
+      seen: "https://img/old-seen.png",
+      unseen: "https://img/old-unseen.png",
+      dup: null,
+      fresh: null,
+    },
+    "partial scan preserves previous identities and ignores newly seen names"
+  );
+  console.log(`self-test passed (${cases.length} classification + 4 state + 2 day-key + ${ages.length} age + ${titles.length} title + 2 scheduled-slot + 14 list, mode and cutoff + 11 picker and legacy schedule cases + 2 identity-cache cases)`);
 }
 
 async function main() {
@@ -551,6 +653,8 @@ async function run(args) {
     return;
   }
 
+  if (scheduled && requiresList && !dryRun && !isScheduledTimeDue()) return;
+
   const state = loadState();
   if (scheduled && !dryRun) {
     if (!takeScheduledSlot(state)) return;
@@ -612,14 +716,39 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
     return;
   }
 
-  // List mode still walks the picker's 92-day window once, only to find duplicate names:
-  // titles cannot tell two same-name chats apart once one is open.
-  const { items, ambiguous, partial } = await ensureReady(!legacy);
-  if (!legacy && partial) throw new Error("duplicate-name check did not reach the end of the 92-day window");
-  const duplicates = ambiguousNames(items, ambiguous);
-  const selected = legacy ? legacyScheduleTargets(items, ambiguous) : listTargets(items, list.names, ambiguous);
+  const needSend = requested ? requested.filter((name) => !alreadySent.has(name) && !pending.includes(name)) : [];
+  const canReuse = !legacy && Boolean(list.identities) && needSend.every((name) => list.identities.get(name));
+  let selected;
+  let skippedNames = [];
+  if (canReuse) {
+    selected = requested.map((name) => ({ name, avatarSrc: list.identities.get(name) || "" }));
+    if (!dryRun && needSend.length) {
+      await ensureMessagesReady();
+      await returnToList();
+    }
+  } else {
+    const scan = await ensureReady(!legacy);
+    if (!legacy && scan.partial) throw new Error("duplicate-name check did not reach the end of the 92-day window");
+    const { items, ambiguous } = scan;
+    const duplicates = ambiguousNames(items, ambiguous);
+    selected = legacy ? legacyScheduleTargets(items, ambiguous) : listTargets(items, list.names, ambiguous);
+    skippedNames = [...duplicates].filter((name) => (legacy || list.names.has(name)) && (!only || name === only));
+    if (!legacy && !dryRun && !only) {
+      const nextIdentities = identitiesForSelection(list.names, scan, list.identities);
+      const hasVerified = [...nextIdentities.values()].some(Boolean);
+      const changed = !list.identities
+        || nextIdentities.size !== list.identities.size
+        || [...nextIdentities].some(([name, avatar]) => list.identities.get(name) !== avatar);
+      if (hasVerified && changed) {
+        const current = loadList();
+        if (current?.names.size === list.names.size && [...list.names].every((name) => current.names.has(name))
+            && current.scheduled === list.scheduled) {
+          saveList(list.names, list.scheduled, nextIdentities);
+        }
+      }
+    }
+  }
   const targets = selected.filter((t) => (!only || t.name === only) && !pending.includes(t.name));
-  const skippedNames = [...duplicates].filter((name) => (legacy || list.names.has(name)) && (!only || name === only));
   if (skippedNames.length) console.log(`同名已跳过：${skippedNames.join("、")}`);
 
   if (dryRun) {
@@ -687,7 +816,7 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
     }
   }
 
-  runJs(jsSetSearch(""));
+  if (!canReuse) runJs(jsSetSearch(""));
 
   const sentList = results.filter((r) => r.ok && !r.skipped);
   const skippedList = results.filter((r) => r.skipped);

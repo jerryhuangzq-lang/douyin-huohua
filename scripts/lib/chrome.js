@@ -234,7 +234,7 @@ async function scanAll(full = false) {
   return scan;
 }
 
-async function ensureReady(full = false, onStage) {
+async function ensureMessagesReady(onStage) {
   const reportPermissionFailure = onStage && ((error) => {
     const details = `${error.message}
 ${error.stderr || ""}`;
@@ -281,6 +281,10 @@ ${error.stderr || ""}`;
   );
   if (!ready) throw new Error("private message list is empty (not logged in or failed to load)");
 
+}
+
+async function ensureReady(full = false, onStage) {
+  await ensureMessagesReady(onStage);
   onStage?.("scan");
   return scanAll(full);
 }
@@ -289,6 +293,8 @@ function jsClickRow(target) {
   return `(function(){${clickHelper}
     const S=${JSON.stringify(S)};
     const NAME=${JSON.stringify(target.name)};
+    const AVATAR=${JSON.stringify(target.avatarSrc || "")};
+    const normalizeTitle=${normalizeTitle.toString()};
     // Same naming as the scan: the title node, else the first text line (rows without the title class).
     const nameOf=x=>{
       const nm=x.querySelector(S.nameText);
@@ -300,6 +306,13 @@ function jsClickRow(target) {
     const matches=[...document.querySelectorAll(S.conversationItem)].filter(x=>nameOf(x)===NAME);
     if(matches.length!==1)return matches.length?'AMBIGUOUS':'NOT_FOUND';
     const it=matches[0];
+    if(AVATAR){
+      const normalized=normalizeTitle(NAME);
+      const sameName=[...document.querySelectorAll(S.conversationItem)].filter(x=>normalizeTitle(nameOf(x))===normalized);
+      if(sameName.length!==1)return 'AMBIGUOUS';
+      const avatar=[...it.querySelectorAll('img')].find(x=>!x.matches(S.streakIcon));
+      if(!avatar||avatar.src!==AVATAR)return 'AVATAR_MISMATCH';
+    }
     it.scrollIntoView({block:'center'});
     click(it);
     return 'CLICKED';
@@ -348,7 +361,8 @@ async function openByRow(target) {
   // 400-page cap (~4800 rows) only guards against a scroller that never reports BOTTOM.
   for (let i = 0; i < 400; i++) {
     const row = runJs(jsClickRow(target));
-    if (row === "AMBIGUOUS") throw new Error("Conversation name is ambiguous");
+    if (row === "AMBIGUOUS") throw new Error("Conversation name is ambiguous; refresh the saved list");
+    if (row === "AVATAR_MISMATCH") throw new Error("Saved conversation identity no longer matches; refresh the saved list");
     if (row === "CLICKED") return true;
     let r = runJs(SCROLL_LIST_PAGE);
     if (r === "NO_SCROLLER") return false;
@@ -539,6 +553,8 @@ module.exports = {
   jsStartScan,
   scanAll,
   ensureReady,
+  ensureMessagesReady,
+  returnToList,
   jsClickRow,
   normalizeTitle,
   titleMatches,
@@ -549,6 +565,5 @@ module.exports = {
   focusTabByUrl,
   openUrlInChrome,
   openChat,
-  returnToList,
   sendTo,
 };

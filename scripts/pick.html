@@ -29,7 +29,7 @@
 <body>
 <main>
   <h1>续火花名单</h1>
-  <p id="status" role="status">等待 Chrome…</p>
+  <p id="status" role="status">正在读取本地名单…</p>
   <form id="picker" hidden>
     <div class="bar savebar">
       <output id="count" aria-live="polite"></output>
@@ -39,6 +39,7 @@
       <label class="search">搜索会话 <input id="search" type="search" autocomplete="off"></label>
       <button type="button" id="select-all">全选</button>
       <button type="button" id="select-none">全不选</button>
+      <button type="button" id="refresh">刷新会话</button>
     </div>
     <fieldset>
       <legend>发送模式</legend>
@@ -58,6 +59,7 @@
   const empty = document.querySelector("#empty");
   const count = document.querySelector("#count");
   const save = document.querySelector("#save");
+  const refresh = document.querySelector("#refresh");
   const entries = [];
   let preserved = 0;
 
@@ -77,7 +79,11 @@
     updateCount();
   }
 
-  async function load() {
+  async function load(refreshing = false) {
+    const current = new Map(entries.map(({ checkbox }) => [checkbox.value, checkbox.checked]));
+    const mode = form.elements.mode.value;
+    status.textContent = refreshing ? "等待 Chrome…" : "正在读取本地名单…";
+    form.inert = true;
     const labels = { chrome: "等待 Chrome…", messages: "等待私信加载…", scan: "扫描会话…" };
     const headers = { "X-Picker-Token": token };
     let scanning = true;
@@ -95,7 +101,7 @@
 
     showProgress();
     try {
-      const response = await fetch("/scan", { headers });
+      const response = await fetch(refreshing ? "/scan?refresh=1" : "/scan", { headers });
       const model = await response.json();
       scanning = false;
       if (!response.ok) {
@@ -103,6 +109,7 @@
         return;
       }
       const rows = document.createDocumentFragment();
+      entries.length = 0;
       for (const item of model.rows) {
         const row = document.createElement("li");
         const label = document.createElement("label");
@@ -110,7 +117,7 @@
         const checkbox = document.createElement("input");
         checkbox.type = "checkbox";
         checkbox.value = item.name;
-        checkbox.checked = item.checked;
+        checkbox.checked = !item.disabled && (current.get(item.name) ?? item.checked);
         checkbox.disabled = item.disabled;
         const name = document.createElement("span");
         name.className = "name";
@@ -123,19 +130,23 @@
         rows.append(row);
         entries.push({ row, checkbox, key: item.name.toLocaleLowerCase() });
       }
-      list.append(rows);
+      list.replaceChildren(rows);
       preserved = model.preserved.length;
-      form.elements.mode.value = model.scheduled ? "scheduled" : "manual";
-      status.textContent = model.partial ? "扫描超时。保存时会保留未扫到的原有选择。" : "";
+      form.elements.mode.value = refreshing ? mode : model.scheduled ? "scheduled" : "manual";
+      status.textContent = model.cached ? "已加载本地名单。要添加好友，请刷新会话。"
+        : model.partial ? "扫描超时。未扫到的原有好友仍列在名单中。" : "";
       filterRows();
       updateCount();
       form.hidden = false;
     } catch (_) {
       scanning = false;
       status.textContent = "与选人服务的连接中断，请重开选人页面重试。";
+    } finally {
+      form.inert = false;
     }
   }
 
+  refresh.addEventListener("click", () => load(true));
   search.addEventListener("input", filterRows);
   list.addEventListener("change", updateCount);
   document.querySelector("#select-all").addEventListener("click", () => selectAll(true));

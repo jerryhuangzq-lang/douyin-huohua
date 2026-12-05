@@ -191,4 +191,18 @@ final class ErrorAdvisorTests: XCTestCase {
         XCTAssertTrue(joinedSteps.contains("前台"))
         XCTAssertTrue(joinedSteps.contains("亮"))
     }
+
+    func testExit2InvalidScheduledTimeReturnsResetAdvice() {
+        let advice = ErrorAdvisor.advise(
+            exitCode: 2,
+            outputLines: ["fatal: Invalid Beijing scheduled time"]
+        )
+
+        XCTAssertNotNil(advice)
+        XCTAssertNil(advice?.settingsURL)
+        XCTAssertTrue(advice?.title.contains("发送时间") == true)
+        let joinedSteps = advice?.steps.joined(separator: "\n") ?? ""
+        XCTAssertTrue(joinedSteps.contains("北京时间"))
+        XCTAssertTrue(joinedSteps.contains("schedule-time"))
+    }
 }
