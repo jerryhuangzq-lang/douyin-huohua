@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-05 - v0.2.4
+
+- Daily job: a failure before any sticker could have been sent (Chrome not open, page not loaded, scan failed, sticker missing) no longer uses up the day; the next 10-minute check tries again. Once a sticker may have been sent, the rest of the Beijing day is skipped as before.
+- Repeated daily-job failures notify only once per Beijing day.
+- A chat left "pending" by an interrupted manual run no longer makes the daily job rerun every 10 minutes.
+- Not yet verified on a real Chrome run or a real background trigger.
+
 ## 2026-12-04 - v0.2.3
 
 - Picker opens on the saved list and scans the last 92 days only when 刷新会话 is clicked; re-added friends with a same-name chat are disabled, and saving from the cached view drops unchecked friends.

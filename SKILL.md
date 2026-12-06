@@ -51,7 +51,7 @@ node scripts/huohua.js --mark-failed
 # Mark given chats as already sent today (so they are skipped), without sending
 node scripts/huohua.js --mark-sent "好友名" "另一个好友"
 
-# Install / remove the launchd job (checks every 10 min while awake; runs at most once per day)
+# Install / remove the launchd job (checks every 10 min while awake; sends at most one round per day; failures before any sticker click retry at the next check)
 # launchd label defaults to com.<user>.douyin-huohua; override with HUOHUA_LABEL=...
 bash scripts/install.sh
 bash scripts/install.sh --uninstall
