@@ -2,7 +2,7 @@
 
 const { execFileSync } = require("child_process");
 const path = require("path");
-const { loadConfig, saveState, clearPending, today } = require("./state");
+const { loadConfig, saveState, clearPending, takeScheduledSlot, releaseScheduledSlot, today } = require("./state");
 
 const CFG = loadConfig();
 const S = CFG.selectors;
@@ -456,10 +456,10 @@ async function returnToList() {
   }
 }
 
-async function sendTo(target, state) {
+async function sendTo(target, state, options) {
   let result;
   try {
-    result = await sendToInner(target, state);
+    result = await sendToInner(target, state, options);
     return result;
   } finally {
     // A row-opened chat leaves the list in place; only unexpected/non-row paths need cleanup.
@@ -467,7 +467,7 @@ async function sendTo(target, state) {
   }
 }
 
-async function sendToInner(target, state) {
+async function sendToInner(target, state, { scheduled = false } = {}) {
   const opened = await openChat(target);
   if (!opened.ok) return { ok: false, reason: `open chat: ${opened.reason}`, noFocus: opened.noFocus };
   const via = opened.via;
@@ -502,9 +502,18 @@ async function sendToInner(target, state) {
   if (!panel) return { ok: false, reason: "emoji panel did not open" };
 
   if (state.date !== today()) throw Object.assign(new Error("Beijing date changed; start a new run"), { code: "DAY_CHANGED" });
-  // A crash after the click cannot be distinguished from a delivered sticker.
+  // Claim the scheduled day at the same disk write as pending so a crash after
+  // the click skips further checks, while a save failure aborts with zero clicks.
+  const claimedDay = scheduled && takeScheduledSlot(state);
   (state.pending ??= []).push(target.name);
-  saveState(state);
+  try {
+    saveState(state);
+  } catch (error) {
+    clearPending(state, target.name);
+    if (claimedDay) releaseScheduledSlot(state);
+    error.abortRun = true;
+    throw error;
+  }
   const emojiClick = runJs(`(function(){
     const S=${JSON.stringify(S)};
     if(document.title.replace(/\\s+/g,' ').trim()!==${JSON.stringify(normalizeTitle(target.name))})return 'CHAT_CHANGED';
@@ -523,7 +532,13 @@ async function sendToInner(target, state) {
   if (emojiClick !== "CLICKED") {
     if (["CHAT_CHANGED", "NO_ITEM", "NO_IMAGE"].includes(emojiClick)) {
       clearPending(state, target.name);
-      saveState(state);
+      if (claimedDay) releaseScheduledSlot(state);
+      try {
+        saveState(state);
+      } catch (error) {
+        error.abortRun = true;
+        throw error;
+      }
     }
     return { ok: false, reason: `emoji item: ${emojiClick}` };
   }

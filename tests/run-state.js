@@ -22,12 +22,17 @@ if (require.main !== module) {
   cp.execFileSync = (cmd, args, options) => {
     if (cmd === "/usr/bin/lockf") return exec(cmd, args, options);
     if (cmd !== "osascript") throw new Error("Unexpected external command: " + cmd);
-    if (args[0] === "-e") return "";
+    if (args[0] === "-e") {
+      if (String(args[1]).includes("display notification")) fs.appendFileSync(path.join(dir, "notes"), "note\n");
+      return "";
+    }
     fs.appendFileSync(path.join(dir, "browser"), "probe\n");
     const js = args[2];
     if (js.includes("location.href")) return "https://www.douyin.com/chat";
     if (js.includes("imgBox.click()")) {
-      if (process.env.FAIL_EMOJI) return process.env.FAIL_EMOJI;
+      if (process.env.FAIL_EMOJI && (!process.env.FAIL_EMOJI_ON_CHAT || currentChat === process.env.FAIL_EMOJI_ON_CHAT)) {
+        return process.env.FAIL_EMOJI;
+      }
       fs.appendFileSync(path.join(dir, "clicks"), "click\n");
       if (process.env.STOP_AT_CLICK) process.exit(9);
       return "CLICKED";
@@ -48,14 +53,16 @@ if (require.main !== module) {
       const ambiguous = [];
       if (process.env.DUPLICATE) ambiguous.push("Sample");
       if (process.env.EXTRA_DUP) ambiguous.push("Dup");
-      return JSON.stringify({ items, partial: false, ambiguous });
+      return JSON.stringify({ items, partial: Boolean(process.env.SCAN_PARTIAL), ambiguous });
     }
     if (js.includes("matches.length!==1")) {
       if (process.env.AVATAR_CHANGED && js.includes('const AVATAR="https://example.invalid/fixture.png"')) return "AVATAR_MISMATCH";
       const match = js.match(/const NAME=([^\n;]+);/);
+      if (match && process.env.FAIL_CHAT === JSON.parse(match[1])) return "NOT_FOUND";
       if (match) currentChat = JSON.parse(match[1]);
       return "CLICKED";
     }
+    if (js.includes("NO_SCROLLER")) return "NO_SCROLLER";
     if (js.includes("[document.title,")) return JSON.stringify([currentChat, true]);
     if (js.includes("return document.title")) return currentChat;
     if (js.includes("document.hasFocus()")) return "Y";
@@ -68,6 +75,15 @@ if (require.main !== module) {
       if (typeof data === "string" && data.includes('"New|"')) {
         write(file, data.slice(0, 3), ...args);
         process.exit(9);
+      }
+      return write(file, data, ...args);
+    };
+  }
+  if (process.env.FAIL_DONE_SAVE) {
+    const write = fs.writeFileSync;
+    fs.writeFileSync = (file, data, ...args) => {
+      if (typeof data === "string" && data.includes('"done"')) {
+        throw Object.assign(new Error("simulated disk full"), { code: "ENOSPC" });
       }
       return write(file, data, ...args);
     };
@@ -274,6 +290,147 @@ if (require.main !== module) {
     const mixedRun3Sent = JSON.parse(fs.readFileSync(state)).sent;
     assert.ok(mixedRun3Sent[`Sample|${avatar}`]);
     assert.ok(mixedRun3Sent[`OldFriend|${oldFriendAvatar}`]);
+
+    // Scheduled same-day retry & send-boundary checks (with temporary state dir).
+    const sched = ["--run", "--scheduled"];
+    const day1 = "2026-12-04T15:50:00Z"; // 2026-12-04 23:50 Beijing
+    const day2 = "2026-12-04T16:00:00Z"; // 2026-12-05 00:00 Beijing
+    const browserProbes = () => (fs.existsSync(browser) ? fs.readFileSync(browser, "utf8").split("\n").filter(Boolean).length : 0);
+    const clickCount = () => (fs.existsSync(clicks) ? fs.readFileSync(clicks, "utf8").split("\n").filter(Boolean).length : 0);
+    const resetDay = (date = "2026-12-04") => {
+      fs.writeFileSync(list, JSON.stringify({ names: ["Sample"], scheduled: true }));
+      fs.writeFileSync(state, JSON.stringify({ date, sent: {} }));
+    };
+
+    // Row 1: fail before any click (scan/page not ready) -> second check same Beijing day retries.
+    // Repeated failures notify once per day; the eventual success notifies again.
+    const noteCount = () => (fs.existsSync(path.join(dir, "notes")) ? fs.readFileSync(path.join(dir, "notes"), "utf8").split("\n").filter(Boolean).length : 0);
+    resetDay();
+    const clicksR1 = clickCount();
+    const notesR1 = noteCount();
+    status(sched, 2, { BEIJING_TEST_TIME: day1, SCAN_REFUSED: "1" });
+    status(sched, 2, { BEIJING_TEST_TIME: day1, SCAN_REFUSED: "1" });
+    assert.equal(noteCount(), notesR1 + 1);
+    assert.equal(clickCount(), clicksR1);
+    assert.equal(JSON.parse(fs.readFileSync(state)).done, undefined);
+    status(sched, 0, { BEIJING_TEST_TIME: day1 });
+    assert.equal(noteCount(), notesR1 + 2);
+    assert.equal(clickCount(), clicksR1 + 1);
+    assert.equal(JSON.parse(fs.readFileSync(state)).done, true);
+
+    // A pending name left by a killed manual run ends today's scheduled checks.
+    fs.writeFileSync(list, JSON.stringify({ names: ["Sample"], scheduled: true }));
+    fs.writeFileSync(state, JSON.stringify({ date: "2026-12-04", sent: {}, pending: ["Sample"] }));
+    status(sched, 1, { BEIJING_TEST_TIME: day1 });
+    assert.equal(JSON.parse(fs.readFileSync(state)).done, true);
+    const probesPending = browserProbes();
+    status(sched, 0, { BEIJING_TEST_TIME: day1 });
+    assert.equal(browserProbes(), probesPending);
+
+    // Row 2: first click returns explicit NO_ITEM / NO_IMAGE / CHAT_CHANGED -> second check same Beijing day retries.
+    for (const reason of ["NO_ITEM", "NO_IMAGE", "CHAT_CHANGED"]) {
+      resetDay();
+      const clicksR2 = clickCount();
+      status(sched, 1, { BEIJING_TEST_TIME: day1, FAIL_EMOJI: reason });
+      assert.equal(clickCount(), clicksR2);
+      assert.equal(JSON.parse(fs.readFileSync(state)).done, undefined);
+      status(sched, 0, { BEIJING_TEST_TIME: day1 });
+      assert.equal(clickCount(), clicksR2 + 1);
+      assert.equal(JSON.parse(fs.readFileSync(state)).done, true);
+    }
+
+    // Row 3: click outcome lost (killed at click or unknown click return) -> second check same Beijing day skipped.
+    resetDay();
+    const clicksR3 = clickCount();
+    status(sched, 9, { BEIJING_TEST_TIME: day1, STOP_AT_CLICK: "1" });
+    assert.equal(clickCount(), clicksR3 + 1);
+    assert.equal(JSON.parse(fs.readFileSync(state)).done, true);
+    const probesR3 = browserProbes();
+    status(sched, 0, { BEIJING_TEST_TIME: day1 });
+    assert.equal(browserProbes(), probesR3);
+    assert.equal(clickCount(), clicksR3 + 1);
+
+    resetDay();
+    const clicksR3b = clickCount();
+    status(sched, 1, { BEIJING_TEST_TIME: day1, FAIL_EMOJI: "UNKNOWN_RETURN" });
+    assert.equal(clickCount(), clicksR3b);
+    assert.equal(JSON.parse(fs.readFileSync(state)).done, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(state)).pending, ["Sample"]);
+    const probesR3b = browserProbes();
+    status(sched, 0, { BEIJING_TEST_TIME: day1 });
+    assert.equal(browserProbes(), probesR3b);
+    assert.equal(clickCount(), clicksR3b);
+
+    // Row 4: first friend sent, second failed (pre-click or NO_ITEM) -> second check same Beijing day skipped.
+    for (const failEnv of [{ FAIL_CHAT: "OldFriend" }, { FAIL_EMOJI_ON_CHAT: "OldFriend", FAIL_EMOJI: "NO_ITEM" }]) {
+      fs.writeFileSync(list, JSON.stringify({ names: ["Sample", "OldFriend"], scheduled: true }));
+      fs.writeFileSync(state, JSON.stringify({ date: "2026-12-04", sent: {} }));
+      const clicksR4 = clickCount();
+      status(sched, 1, { BEIJING_TEST_TIME: day1, OLD_FRIEND_AVATAR: "", ...failEnv });
+      assert.equal(clickCount(), clicksR4 + 1);
+      assert.equal(JSON.parse(fs.readFileSync(state)).done, true);
+      const probesR4 = browserProbes();
+      status(sched, 0, { BEIJING_TEST_TIME: day1, OLD_FRIEND_AVATAR: "" });
+      assert.equal(browserProbes(), probesR4);
+      assert.equal(clickCount(), clicksR4 + 1);
+    }
+
+    // Row 5a: scan ok, zero targets (duplicate-only saved list, and legacy scan with no gray/reigniting targets) -> second check same Beijing day skipped.
+    resetDay();
+    const clicksR5a = clickCount();
+    status(sched, 0, { BEIJING_TEST_TIME: day1, DUPLICATE: "1" });
+    assert.equal(clickCount(), clicksR5a);
+    assert.equal(JSON.parse(fs.readFileSync(state)).done, true);
+    const probesR5a = browserProbes();
+    status(sched, 0, { BEIJING_TEST_TIME: day1 });
+    assert.equal(browserProbes(), probesR5a);
+    assert.equal(clickCount(), clicksR5a);
+
+    fs.rmSync(list, { force: true });
+    fs.writeFileSync(state, JSON.stringify({ date: "2026-12-04", sent: {} }));
+    status(sched, 0, { BEIJING_TEST_TIME: day1, HIDE_SAMPLE: "1" });
+    assert.equal(clickCount(), clicksR5a);
+    assert.equal(JSON.parse(fs.readFileSync(state)).done, true);
+    const probesR5Legacy = browserProbes();
+    status(sched, 0, { BEIJING_TEST_TIME: day1 });
+    assert.equal(browserProbes(), probesR5Legacy);
+    assert.equal(clickCount(), clicksR5a);
+
+    // A partial legacy scan with no targets may have missed chats: retry later.
+    fs.writeFileSync(state, JSON.stringify({ date: "2026-12-04", sent: {} }));
+    status(sched, 0, { BEIJING_TEST_TIME: day1, HIDE_SAMPLE: "1", SCAN_PARTIAL: "1" });
+    assert.equal(JSON.parse(fs.readFileSync(state)).done, undefined);
+
+    // Row 5b: all targets already sent today -> second check same Beijing day skipped.
+    fs.writeFileSync(list, JSON.stringify({ names: ["Sample"], scheduled: true }));
+    fs.writeFileSync(state, JSON.stringify({ date: "2026-12-04", sent: { "Sample|": "2026-12-04T01:00:00Z" } }));
+    const clicksR5b = clickCount();
+    status(sched, 0, { BEIJING_TEST_TIME: day1 });
+    assert.equal(clickCount(), clicksR5b);
+    assert.equal(JSON.parse(fs.readFileSync(state)).done, true);
+    const probesR5b = browserProbes();
+    status(sched, 0, { BEIJING_TEST_TIME: day1 });
+    assert.equal(browserProbes(), probesR5b);
+    assert.equal(clickCount(), clicksR5b);
+
+    // Extra 1: day-mark save fails -> aborts with zero clicks, and subsequent check still retries.
+    fs.writeFileSync(list, JSON.stringify({ names: ["Sample", "OldFriend"], scheduled: true }));
+    fs.writeFileSync(state, JSON.stringify({ date: "2026-12-04", sent: {} }));
+    const clicksSaveFail = clickCount();
+    status(sched, 2, { BEIJING_TEST_TIME: day1, OLD_FRIEND_AVATAR: "", FAIL_DONE_SAVE: "1" });
+    assert.equal(clickCount(), clicksSaveFail);
+    assert.equal(JSON.parse(fs.readFileSync(state)).done, undefined);
+    status(sched, 0, { BEIJING_TEST_TIME: day1, OLD_FRIEND_AVATAR: "" });
+    assert.equal(clickCount(), clicksSaveFail + 2);
+
+    // Extra 2: new Beijing day -> new scheduled run allowed even after previous day done.
+    const probesRollover = browserProbes();
+    status(sched, 0, { BEIJING_TEST_TIME: day1 });
+    assert.equal(browserProbes(), probesRollover);
+    const clicksRollover = clickCount();
+    status(sched, 0, { BEIJING_TEST_TIME: day2, OLD_FRIEND_AVATAR: "" });
+    assert.equal(clickCount(), clicksRollover + 2);
+    assert.equal(JSON.parse(fs.readFileSync(state)).date, "2026-12-05");
 
     console.log("passed: cached identity reuse and mismatch, unseen legacy fallback, mixed identity backfill, Beijing time gate, no duplicate send, Beijing midnight");
     console.log("passed: App schedule guards, skipped-run summary, corrupt state, interrupted write, overlapping runs, duplicate names, interrupted click, same-day retry and day rollover");

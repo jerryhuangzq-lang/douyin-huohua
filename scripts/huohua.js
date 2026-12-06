@@ -20,6 +20,7 @@ const {
   saveState,
   clearPending,
   takeScheduledSlot,
+  releaseScheduledSlot,
   isScheduledTimeDue,
   parseList,
   loadList,
@@ -475,8 +476,10 @@ function selfTest() {
     if (titleMatches(title, name) !== want) throw new Error(`self-test failed: titleMatches(${JSON.stringify(title)}, ${JSON.stringify(name)}) expected ${want}`);
   }
   const slot = {};
-  if (!takeScheduledSlot(slot) || slot.done !== true) throw new Error("self-test failed: first scheduled run not allowed");
-  if (takeScheduledSlot(slot)) throw new Error("self-test failed: second scheduled run allowed");
+  if (!takeScheduledSlot(slot) || slot.done !== true) throw new Error("self-test failed: scheduled slot not claimed");
+  if (takeScheduledSlot(slot)) throw new Error("self-test failed: claimed scheduled slot allowed");
+  releaseScheduledSlot(slot);
+  if (slot.done !== undefined || !takeScheduledSlot(slot)) throw new Error("self-test failed: released scheduled slot did not allow retry");
 
   const rows = [
     { name: "lit", iconSrc: "x/normal_normal.png", text: "lit" },
@@ -566,7 +569,7 @@ function selfTest() {
     },
     "partial scan preserves previous identities and ignores newly seen names"
   );
-  console.log(`self-test passed (${cases.length} classification + 4 state + 2 day-key + ${ages.length} age + ${titles.length} title + 2 scheduled-slot + 14 list, mode and cutoff + 11 picker and legacy schedule cases + 2 identity-cache cases)`);
+  console.log(`self-test passed (${cases.length} classification + 4 state + 2 day-key + ${ages.length} age + ${titles.length} title + 3 scheduled-slot + 14 list, mode and cutoff + 11 picker and legacy schedule cases + 2 identity-cache cases)`);
 }
 
 async function main() {
@@ -595,6 +598,8 @@ async function main() {
   console.error("usage: huohua.js --pick-ui | --pick | --dry-run | --run | --self-test | --version | --mark-sent NAME... | --mark-failed [--only NAME]");
   process.exitCode = 64;
 }
+
+let quietFailure = false;
 
 async function run(args) {
   if (!args.includes("--dry-run")) migrateLegacyState();
@@ -656,10 +661,9 @@ async function run(args) {
   if (scheduled && requiresList && !dryRun && !isScheduledTimeDue()) return;
 
   const state = loadState();
-  if (scheduled && !dryRun) {
-    if (!takeScheduledSlot(state)) return;
-    saveState(state);
-  }
+  if (scheduled && !dryRun && state.done) return;
+  // Scheduled retries run every 10 minutes; only the first failure of the day notifies.
+  quietFailure = scheduled && !dryRun && Boolean(state.failedAt);
   try {
     await processTargets({ state, scheduled, list, legacy, only, dryRun });
   } catch (error) {
@@ -699,8 +703,10 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
   if (requested && requested.every((name) => alreadySent.has(name) || pending.includes(name))) {
     if (!requested.length) console.log("没有待发送会话。");
     else if (dryRun) console.log("演练结束，未发送贴纸。");
-    else if (!pending.length) {
-      console.log(`今天已发过，跳过 ${requested.length} 个会话。`);
+    else if (!pending.length || scheduled) {
+      // A pending name left by a killed manual run must still end today's
+      // scheduled checks, or they would rerun every 10 minutes.
+      if (!pending.length) console.log(`今天已发过，跳过 ${requested.length} 个会话。`);
       state.done = true;
       delete state.failedAt;
       saveState(state);
@@ -720,6 +726,7 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
   const canReuse = !legacy && Boolean(list.identities) && needSend.every((name) => list.identities.get(name));
   let selected;
   let skippedNames = [];
+  let partialScan = false;
   if (canReuse) {
     selected = requested.map((name) => ({ name, avatarSrc: list.identities.get(name) || "" }));
     if (!dryRun && needSend.length) {
@@ -729,6 +736,7 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
   } else {
     const scan = await ensureReady(!legacy);
     if (!legacy && scan.partial) throw new Error("duplicate-name check did not reach the end of the 92-day window");
+    partialScan = Boolean(scan.partial);
     const { items, ambiguous } = scan;
     const duplicates = ambiguousNames(items, ambiguous);
     selected = legacy ? legacyScheduleTargets(items, ambiguous) : listTargets(items, list.names, ambiguous);
@@ -763,6 +771,12 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
       [pending, "pending"],
       [skippedNames, "duplicate"],
     ]);
+    // A partial legacy scan may have missed gray chats further down, so it does not end the day.
+    if ((!pending.length || scheduled) && !only && !partialScan) {
+      state.done = true;
+      delete state.failedAt;
+      saveState(state);
+    }
     console.log("没有待发送会话。");
     console.log(`续火花: sent 0, skipped ${skipped.length}, failed 0`);
     printRunDetails({ skipped });
@@ -791,10 +805,10 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
     }
     let result;
     try {
-      result = await sendTo(target, state);
+      result = await sendTo(target, state, { scheduled });
     } catch (error) {
-      // Once a click is reserved, abort on an unknown outcome or storage failure.
-      if (error.code === "DAY_CHANGED" || state.pending?.includes(target.name)) throw error;
+      // Once a click is reserved or state write fails, abort rather than continuing.
+      if (error.code === "DAY_CHANGED" || error.abortRun || state.pending?.includes(target.name)) throw error;
       result = { ok: false, reason: error.message };
     }
     if (result.ok) {
@@ -852,7 +866,7 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
   if (aborted) {
     console.log(`中止: 连续 ${NO_FOCUS_LIMIT} 个目标页面没有焦点（Chrome 在后台、标签被切走或锁屏）。未处理 (${untried.length}): ${names(untried)}`);
   }
-  notify(summary);
+  if (!(quietFailure && (failed.length || aborted))) notify(summary);
   if (aborted) process.exitCode = 2;
   else if (failed.length > 0) process.exitCode = 1;
 }
@@ -867,7 +881,7 @@ if (require.main === module) {
       return;
     }
     log(`fatal: ${err.message}`);
-    notify(`续火花失败: ${err.message}`);
+    if (!quietFailure) notify(`续火花失败: ${err.message}`);
     console.error(`fatal: ${err.message}`);
     process.exitCode = 2;
   });

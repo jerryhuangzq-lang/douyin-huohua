@@ -205,12 +205,16 @@ function clearPending(state, name) {
   if (!state.pending.length) delete state.pending;
 }
 
-// Strict once per Beijing day: the slot is claimed before the run starts, so a
-// failed attempt does not earn a retry later that day.
+// Once-per-Beijing-day slot: claimed only at the first possible sticker click
+// (or when a scan confirms nothing needs sending), so earlier failures retry.
 function takeScheduledSlot(state) {
   if (state.done) return false;
   state.done = true;
   return true;
+}
+
+function releaseScheduledSlot(state) {
+  delete state.done;
 }
 
 function parseList(list) {
@@ -267,6 +271,7 @@ module.exports = {
   saveState,
   clearPending,
   takeScheduledSlot,
+  releaseScheduledSlot,
   isScheduledTimeDue,
   parseList,
   loadList,
