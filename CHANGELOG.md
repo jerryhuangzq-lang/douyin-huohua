@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-05 - v0.2.5
+
+- Fix: a manual `--run --only NAME` no longer marks the whole Beijing day as done, so the daily job still sends to the other friends on the list that day.
+- Not yet verified on a real Chrome run or a real background trigger.
+
 ## 2026-12-05 - v0.2.4
 
 - Daily job: a failure before any sticker could have been sent (Chrome not open, page not loaded, scan failed, sticker missing) no longer uses up the day; the next 10-minute check tries again. Once a sticker may have been sent, the rest of the Beijing day is skipped as before.
