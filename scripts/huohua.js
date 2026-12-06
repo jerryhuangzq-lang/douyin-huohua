@@ -707,9 +707,12 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
       // A pending name left by a killed manual run must still end today's
       // scheduled checks, or they would rerun every 10 minutes.
       if (!pending.length) console.log(`今天已发过，跳过 ${requested.length} 个会话。`);
-      state.done = true;
-      delete state.failedAt;
-      saveState(state);
+      // --only covers one name, so it must not end the day for the rest of the list.
+      if (!only) {
+        state.done = true;
+        delete state.failedAt;
+        saveState(state);
+      }
     }
     if (!dryRun) {
       const skipped = requested.map((name) => ({
@@ -845,7 +848,7 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
 
   const aborted = untried.length > 0 || noFocusStreak >= NO_FOCUS_LIMIT;
   if (failed.length === 0 && !aborted && !pending.length) {
-    state.done = true;
+    if (!only) state.done = true;
     delete state.failedAt;
   } else {
     state.failedAt = new Date().toISOString();

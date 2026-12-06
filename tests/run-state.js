@@ -423,6 +423,20 @@ if (require.main !== module) {
     status(sched, 0, { BEIJING_TEST_TIME: day1, OLD_FRIEND_AVATAR: "" });
     assert.equal(clickCount(), clicksSaveFail + 2);
 
+    // --only sends one name and must not end the day for the rest of the list.
+    fs.writeFileSync(list, JSON.stringify({ names: ["Sample", "OldFriend"], scheduled: true }));
+    fs.writeFileSync(state, JSON.stringify({ date: "2026-12-04", sent: {} }));
+    const clicksOnly = clickCount();
+    status(["--run", "--only", "Sample"], 0, { BEIJING_TEST_TIME: day1, OLD_FRIEND_AVATAR: "" });
+    assert.equal(clickCount(), clicksOnly + 1);
+    assert.equal(JSON.parse(fs.readFileSync(state)).done, undefined);
+    status(["--run", "--only", "Sample"], 0, { BEIJING_TEST_TIME: day1, OLD_FRIEND_AVATAR: "" });
+    assert.equal(clickCount(), clicksOnly + 1);
+    assert.equal(JSON.parse(fs.readFileSync(state)).done, undefined);
+    status(sched, 0, { BEIJING_TEST_TIME: day1, OLD_FRIEND_AVATAR: "" });
+    assert.equal(clickCount(), clicksOnly + 2);
+    assert.equal(JSON.parse(fs.readFileSync(state)).done, true);
+
     // Extra 2: new Beijing day -> new scheduled run allowed even after previous day done.
     const probesRollover = browserProbes();
     status(sched, 0, { BEIJING_TEST_TIME: day1 });
