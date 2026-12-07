@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-07 - v0.2.7
+
+- Fast path now follows today's chat list order: it walks the list once from the top and sends to every saved friend it reaches, instead of looking friends up one by one in saved-list order. It stops once a whole page is older than 92 days or at the bottom, then makes one more pass from the top for chats that moved up mid-run. It no longer scrolls on into last year's chats.
+- Friends the walk never reaches are reported as failed ("not found in the chat list"); if Chrome loses focus they are reported as not tried.
+- A friend who switched to Douyin's shared default avatar no longer costs a failed lookup and a rescan every day.
+- Independently re-verified (tests and mutation checks); not yet verified on a real Chrome run.
+
 ## 2026-12-07 - v0.2.6
 
 - Fix: on the fast path (every due chat has a saved avatar), most chats failed with "Saved conversation identity no longer matches" and got no sticker, because Douyin serves the same avatar from different image hosts. Avatars are now matched by image key.
