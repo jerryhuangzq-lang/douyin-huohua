@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-07 - v0.2.6
+
+- Fix: on the fast path (every due chat has a saved avatar), most chats failed with "Saved conversation identity no longer matches" and got no sticker, because Douyin serves the same avatar from different image hosts. Avatars are now matched by image key.
+- A friend who really changed their avatar is re-identified by one full scan in the same run and still gets today's sticker; the new avatar is saved. An avatar shared by several chats (Douyin's default) is not used as an identity.
+- Fix: the fast path scrolled to the bottom of the chat list (chats from last year) and back for most friends, about a minute each; each lookup now starts from the top.
+- Not yet verified on a real Chrome run.
+
 ## 2026-12-05 - v0.2.5
 
 - Fix: a manual `--run --only NAME` no longer marks the whole Beijing day as done, so the daily job still sends to the other friends on the list that day.
