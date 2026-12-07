@@ -21,6 +21,7 @@ if (require.main !== module) {
   let currentChat = "Sample";
   let tops = 0;
   let pages = 0;
+  let focusChecks = 0;
   cp.execFileSync = (cmd, args, options) => {
     if (cmd === "/usr/bin/lockf") return exec(cmd, args, options);
     if (cmd !== "osascript") throw new Error("Unexpected external command: " + cmd);
@@ -93,7 +94,11 @@ if (require.main !== module) {
     }
     if (js.includes("[document.title,")) return JSON.stringify([currentChat, true]);
     if (js.includes("return document.title")) return currentChat;
-    if (js.includes("document.hasFocus()")) return process.env.NO_FOCUS ? "N" : "Y";
+    if (js.includes("document.hasFocus()")) {
+      focusChecks++;
+      if (process.env.NO_FOCUS) return "N";
+      return focusChecks <= Number(process.env.NO_FOCUS_FIRST || 0) ? "N" : "Y";
+    }
     if (js.includes("?'YES':'NO'")) return "YES";
     return "OK";
   };
@@ -328,6 +333,10 @@ if (require.main !== module) {
     assert.equal(fs.readFileSync(path.join(dir, "row-tries"), "utf8"), "try\n");
     assert.equal(fs.readFileSync(path.join(dir, "scrolls"), "utf8"), "", "a missed click must not scroll the walk on");
     assert.deepEqual(walked.details.failed.map((f) => f.name), ["Beta", "Alpha", "Gamma"]);
+    // Chrome slow to come forward (startup check plus the walk's first raise both miss):
+    // the second, longer raise succeeds and the run goes on.
+    walked = walkRun(["--run"], 0, { NO_FOCUS_FIRST: "4" });
+    assert.equal(walked.order, "Alpha\nBeta\nGamma\n");
     // Page without focus: everyone left is not tried (exit 2), not failed.
     walked = walkRun(["--run"], 2, { NO_FOCUS: "1" });
     assert.equal(walked.order, "");

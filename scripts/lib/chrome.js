@@ -515,11 +515,16 @@ const FRONT_TAB_AS = `on run argv
   return "NO_TAB"
 end run`;
 
-async function ensureFocus(force = false) {
-  if (!force && hasFocus()) return true;
-  execFileSync("osascript", ["-e", FRONT_TAB_AS, CFG.urlNeedle]);
-  await sleep(force ? 1500 : 800);
-  return hasFocus();
+// Right after the app's 立即发送 click Chrome can take over a second to come forward, so a
+// failed raise is retried once with a longer wait before the page counts as unfocused.
+async function ensureFocus() {
+  if (hasFocus()) return true;
+  for (const wait of [800, 1500]) {
+    execFileSync("osascript", ["-e", FRONT_TAB_AS, CFG.urlNeedle]);
+    await sleep(wait);
+    if (hasFocus()) return true;
+  }
+  return false;
 }
 
 function focusTabByUrl(url) {
