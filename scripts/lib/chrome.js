@@ -362,19 +362,96 @@ async function waitChatOpen(target) {
   return { ok: ok !== null, title: last };
 }
 
+// The first mounted row (top to bottom) whose name is still due: {due}, else {old} when every
+// mounted row is past the picker window, else {}.
+function jsFirstDue(names) {
+  return `(function(){
+    const S=${JSON.stringify(S)};
+    const NAMES=new Set(${JSON.stringify(names)});
+    const ageDays=${ageDays.toString()};
+    const withinPickWindow=${withinPickWindow.toString()};
+    const nameOf=x=>{
+      const nm=x.querySelector(S.nameText);
+      const lines=(x.innerText||'').split('\\n').map(s=>s.trim()).filter(Boolean);
+      return ((nm?nm.textContent:lines[0])||'').trim();
+    };
+    const rows=[...document.querySelectorAll(S.conversationItem)];
+    const hit=rows.find(x=>NAMES.has(nameOf(x)));
+    if(hit)return JSON.stringify({due:nameOf(hit)});
+    const old=rows.length>0&&rows.every(x=>!withinPickWindow(ageDays(x.querySelector(S.timeStr)?.textContent),${PICK_DAYS}));
+    return JSON.stringify(old?{old:true}:{});
+  })()`;
+}
+
+// Walk the list down from the current position to the next row still due. Chats are sent in
+// screen order, which changes every day; the saved list's order does not matter. Returns the
+// name, or null at the bottom or once a whole page is older than the picker window.
+async function nextDueName(names) {
+  // 400-page cap (~4800 rows) only guards against a scroller that never reports BOTTOM.
+  for (let i = 0; i < 400; i++) {
+    const found = JSON.parse(runJs(jsFirstDue(names)));
+    if (found.due !== undefined) return found.due;
+    if (found.old) return null;
+    let r = runJs(SCROLL_LIST_PAGE);
+    if (r === "NO_SCROLLER") return null;
+    if (r === "BOTTOM") {
+      // Older rows lazy-load at the bottom: give them a moment before treating it as the end.
+      await sleep(1500);
+      r = runJs(SCROLL_LIST_PAGE);
+      if (r !== "MOVED") return null;
+    }
+    await sleep(500);
+  }
+  return null;
+}
+
+// Fast-path queue: walk the list from the top and hand out each saved friend when the walk
+// reaches their row. One second pass from the top catches chats that jumped above the walk
+// (a new message mid-run) or rows that lazy-loaded late. Whoever is never reached stays in rest().
+function walkDue(targets) {
+  const due = new Map(targets.map((t) => [t.name, t]));
+  let passes = 0;
+  let focusLost = false;
+  const toTop = async () => {
+    passes++;
+    runJs(SCROLL_LIST_TOP);
+    await sleep(500);
+  };
+  return {
+    async next() {
+      if (!due.size) return null;
+      if (!(await ensureFocus())) {
+        focusLost = true;
+        return null;
+      }
+      if (!passes) await toTop();
+      let name = await nextDueName([...due.keys()]);
+      if (name === null && passes < 2) {
+        await toTop();
+        name = await nextDueName([...due.keys()]);
+      }
+      if (name === null || !due.has(name)) {
+        if (!hasFocus()) focusLost = true;
+        return null;
+      }
+      const target = due.get(name);
+      due.delete(name);
+      return { ...target, onScreen: true };
+    },
+    rest: () => [...due.values()],
+    focusLost: () => focusLost,
+  };
+}
+
 // Rows are clicked in scan order (top to bottom), so the list is not reset between targets:
 // the next target is on screen or further down. A sent chat jumps to the top and only shifts
 // rows above the remaining targets. At the bottom, restart from the top once, then give up.
-// fromTop: targets are not in screen order (saved-list order), so walking on from the
-// current position would run past the 92-day window to the bottom; start each one from the top.
-async function openByRow(target, { fromTop = false } = {}) {
-  let wrapped = fromTop;
-  if (fromTop) {
-    runJs(SCROLL_LIST_TOP);
-    await sleep(500);
-  }
+// A target the walk just found (onScreen) gets one click attempt: if its row moved away,
+// walking the whole list for it would scroll on into years-old chats.
+async function openByRow(target) {
+  let wrapped = false;
   // 400-page cap (~4800 rows) only guards against a scroller that never reports BOTTOM.
-  for (let i = 0; i < 400; i++) {
+  for (let i = 0; i < (target.onScreen ? 1 : 400); i++) {
     const row = runJs(jsClickRow(target));
     if (row === "AMBIGUOUS") throw new Error("Conversation name is ambiguous; refresh the saved list");
     if (String(row).startsWith("AVATAR_MISMATCH")) {
@@ -450,9 +527,9 @@ function openUrlInChrome(url) {
 }
 
 // Chats are only ever opened by walking the conversation list; IM search often hangs.
-async function openChat(target, options) {
+async function openChat(target) {
   await ensureFocus();
-  if (!(await openByRow(target, options))) {
+  if (!(await openByRow(target))) {
     const focused = hasFocus();
     return { ok: false, noFocus: !focused, reason: focused ? "not found in the chat list" : NO_FOCUS_REASON };
   }
@@ -485,8 +562,8 @@ async function sendTo(target, state, options) {
   }
 }
 
-async function sendToInner(target, state, { scheduled = false, fromTop = false } = {}) {
-  const opened = await openChat(target, { fromTop });
+async function sendToInner(target, state, { scheduled = false } = {}) {
+  const opened = await openChat(target);
   if (!opened.ok) return { ok: false, reason: `open chat: ${opened.reason}`, noFocus: opened.noFocus };
   const via = opened.via;
 
@@ -589,6 +666,8 @@ module.exports = {
   ensureMessagesReady,
   returnToList,
   jsClickRow,
+  jsFirstDue,
+  walkDue,
   avatarId,
   normalizeTitle,
   titleMatches,

@@ -45,6 +45,7 @@ const {
   openUrlInChrome,
   sendTo,
   avatarId,
+  walkDue,
 } = require("./lib/chrome");
 
 function classify(item) {
@@ -830,9 +831,13 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
   log("run start");
   let noFocusStreak = 0;
   let untried = [];
+  const queueOf = (list) => {
+    let i = 0;
+    return { next: async () => list[i++] ?? null, rest: () => list.slice(i) };
+  };
   // Returns false when the run must stop (schedule turned off or no page focus).
-  const sendBatch = async (batch) => {
-    for (const [idx, target] of batch.entries()) {
+  const sendBatch = async (queue) => {
+    for (let target; (target = await queue.next()) !== null;) {
       const currentList = loadList();
       if (!legacy && !currentList) throw new Error("send list disappeared or became unreadable mid-run");
       if (!(legacy && legacySchedule(scheduled, currentList))) {
@@ -850,7 +855,7 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
       }
       let result;
       try {
-        result = await sendTo(target, state, { scheduled, fromTop: canReuse });
+        result = await sendTo(target, state, { scheduled });
       } catch (error) {
         // Once a click is reserved or state write fails, abort rather than continuing.
         if (error.code === "DAY_CHANGED" || error.abortRun || state.pending?.includes(target.name)) throw error;
@@ -869,14 +874,37 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
       }
       noFocusStreak = !result.ok && result.noFocus ? noFocusStreak + 1 : 0;
       if (noFocusStreak >= NO_FOCUS_LIMIT) {
-        untried = batch.slice(idx + 1).filter((t) => !alreadySent.has(t.name));
+        untried = queue.rest().filter((t) => !alreadySent.has(t.name));
         log(`abort: ${NO_FOCUS_LIMIT} targets in a row failed with no page focus; ${untried.length} not tried`);
         return false;
       }
     }
     return true;
   };
-  const finished = await sendBatch(targets);
+  let finished;
+  if (canReuse) {
+    // Chats go in today's screen order: walk down from the top and send to each saved friend
+    // the walk reaches. The saved list's own order does not matter.
+    for (const t of targets.filter((t) => alreadySent.has(t.name))) {
+      log(`skip ${t.name}: already sent today`);
+      results.push({ name: t.name, ok: true, skipped: true });
+    }
+    const walk = walkDue(targets.filter((t) => !alreadySent.has(t.name)));
+    finished = await sendBatch(walk);
+    if (finished && walk.rest().length && walk.focusLost()) {
+      // A background tab stops rendering rows, so the walk ended blind: not tried, not failed.
+      untried = walk.rest();
+      log(`abort: page lost focus during the walk; ${untried.length} not tried`);
+      finished = false;
+    } else if (finished) {
+      for (const t of walk.rest()) {
+        log(`fail ${t.name}: not found in the chat list`);
+        results.push({ name: t.name, ok: false, reason: "not found in the chat list" });
+      }
+    }
+  } else {
+    finished = await sendBatch(queueOf(targets));
+  }
   const stale = results.filter((r) => r.stale);
   if (finished && canReuse && stale.length) {
     // A changed avatar must not cost the friend today's streak: rescan once, refresh the saved
@@ -886,7 +914,7 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
       const retried = new Set(retry.map((t) => t.name));
       const replaced = results.filter((r) => r.stale && retried.has(r.name));
       results.splice(0, results.length, ...results.filter((r) => !replaced.includes(r)));
-      await sendBatch(retry);
+      await sendBatch(queueOf(retry));
       // A retry cut short (schedule turned off, name removed) must not erase the recorded failure.
       const accounted = new Set([...results, ...untried].map((r) => r.name));
       results.push(...replaced.filter((r) => !accounted.has(r.name)));

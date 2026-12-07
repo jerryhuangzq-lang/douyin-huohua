@@ -19,6 +19,8 @@ if (require.main !== module) {
   const exec = cp.execFileSync;
   const dir = process.env.HUOHUA_HOME;
   let currentChat = "Sample";
+  let tops = 0;
+  let pages = 0;
   cp.execFileSync = (cmd, args, options) => {
     if (cmd === "/usr/bin/lockf") return exec(cmd, args, options);
     if (cmd !== "osascript") throw new Error("Unexpected external command: " + cmd);
@@ -34,6 +36,7 @@ if (require.main !== module) {
         return process.env.FAIL_EMOJI;
       }
       fs.appendFileSync(path.join(dir, "clicks"), "click\n");
+      fs.appendFileSync(path.join(dir, "sent-order"), currentChat + "\n");
       if (process.env.STOP_AT_CLICK) process.exit(9);
       return "CLICKED";
     }
@@ -60,21 +63,36 @@ if (require.main !== module) {
       return JSON.stringify({ items, partial: Boolean(process.env.SCAN_PARTIAL), ambiguous });
     }
     if (js.includes("a.scrollTop=0;")) {
-      fs.appendFileSync(path.join(dir, "walk"), "top\n");
+      tops++;
+      fs.appendFileSync(path.join(dir, "tops"), "top\n");
       return "OK";
     }
+    if (js.includes("JSON.stringify({due:")) {
+      // The fast-path walk: first due chat in today's screen order (SCREEN_ORDER; after the
+      // second scroll to the top, SCREEN_ORDER_AFTER_WRAP), else list order.
+      const names = JSON.parse(js.match(/const NAMES=new Set\((.*)\);/)[1]);
+      const order = tops >= 2 && process.env.SCREEN_ORDER_AFTER_WRAP !== undefined
+        ? process.env.SCREEN_ORDER_AFTER_WRAP : process.env.SCREEN_ORDER;
+      const screen = order !== undefined ? order.split(",") : names;
+      const due = screen.find((n) => names.includes(n));
+      return JSON.stringify(due === undefined ? { old: true } : { due });
+    }
     if (js.includes("matches.length!==1")) {
-      fs.appendFileSync(path.join(dir, "walk"), "row\n");
+      fs.appendFileSync(path.join(dir, "row-tries"), "try\n");
       if (process.env.AVATAR_CHANGED && js.includes('const AVATAR="https://example.invalid/fixture.png"')) return "AVATAR_MISMATCH https://example.invalid/now.png";
       const match = js.match(/const NAME=([^\n;]+);/);
       if (match && process.env.FAIL_CHAT === JSON.parse(match[1])) return "NOT_FOUND";
       if (match) currentChat = JSON.parse(match[1]);
       return "CLICKED";
     }
-    if (js.includes("NO_SCROLLER")) return "NO_SCROLLER";
+    if (js.includes("NO_SCROLLER")) {
+      if (!process.env.SCROLL_PAGES) return "NO_SCROLLER";
+      pages++;
+      return pages <= Number(process.env.SCROLL_PAGES) ? "MOVED" : "BOTTOM";
+    }
     if (js.includes("[document.title,")) return JSON.stringify([currentChat, true]);
     if (js.includes("return document.title")) return currentChat;
-    if (js.includes("document.hasFocus()")) return "Y";
+    if (js.includes("document.hasFocus()")) return process.env.NO_FOCUS ? "N" : "Y";
     if (js.includes("?'YES':'NO'")) return "YES";
     return "OK";
   };
@@ -251,9 +269,7 @@ if (require.main !== module) {
     fs.unlinkSync(scheduleTime);
 
     // A friend's changed avatar: one rescan saves the new avatar and the chat is still sent today.
-    // Saved-list order is not screen order, so every reuse lookup starts from the list top.
     fs.writeFileSync(state, JSON.stringify({ date: "2020-01-01", sent: {} }));
-    fs.writeFileSync(path.join(dir, "walk"), "");
     const clicksBeforeRescan = fs.readFileSync(clicks, "utf8");
     const newAvatar = "https://example.invalid/new.png";
     const rescued = status(["--run"], 0, { AVATAR_CHANGED: "1", SAMPLE_AVATAR: newAvatar });
@@ -261,9 +277,49 @@ if (require.main !== module) {
     assert.equal(fs.readFileSync(clicks, "utf8"), clicksBeforeRescan + "click\n");
     assert.equal(fs.readFileSync(path.join(dir, "scans"), "utf8"), scans + "scan\n");
     assert.equal(JSON.parse(fs.readFileSync(list)).identities.Sample, newAvatar);
-    const walk = fs.readFileSync(path.join(dir, "walk"), "utf8");
-    // fromTop lookup, mismatch, scan end, rescan scan-to-top, fromTop retry lookup.
-    assert.equal(walk, "top\nrow\ntop\ntop\nrow\n");
+
+    // Fast path follows today's screen order, not the saved list's order; a saved friend the
+    // walk never reaches is a failure, not silently dropped.
+    const fixed = (key) => `https://p11.douyinpic.com/img/aweme-avatar/${key}~c5_168x168.webp`;
+    fs.writeFileSync(list, JSON.stringify({
+      names: ["Alpha", "Beta", "Gamma"], scheduled: true,
+      identities: { Alpha: fixed("a"), Beta: fixed("b"), Gamma: fixed("g") },
+    }));
+    const walkRun = (args, code, env, sent = {}) => {
+      const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(new Date());
+      fs.writeFileSync(state, JSON.stringify({ date: Object.keys(sent).length ? today : "2020-01-01", sent }));
+      for (const f of ["sent-order", "tops"]) fs.writeFileSync(path.join(dir, f), "");
+      const result = status(args, code, env);
+      return {
+        details: parseRunDetails(result.stdout),
+        order: fs.readFileSync(path.join(dir, "sent-order"), "utf8"),
+        tops: fs.readFileSync(path.join(dir, "tops"), "utf8"),
+      };
+    };
+    const scansBeforeWalk = fs.readFileSync(path.join(dir, "scans"), "utf8");
+    // Starts at the top; a second pass from the top still misses Beta, so Beta fails.
+    let walked = walkRun(["--run"], 1, { SCREEN_ORDER: "Gamma,Other,Alpha" });
+    assert.equal(walked.order, "Gamma\nAlpha\n");
+    assert.equal(walked.tops, "top\ntop\n");
+    assert.deepEqual(walked.details.failed, [{ name: "Beta", reason: "not found in the chat list" }]);
+    assert.equal(fs.readFileSync(path.join(dir, "scans"), "utf8"), scansBeforeWalk);
+    // A chat that jumped above the walk (new message mid-run) is caught by the second pass.
+    walked = walkRun(["--run"], 0, { SCREEN_ORDER: "Gamma", SCREEN_ORDER_AFTER_WRAP: "Beta,Alpha" });
+    assert.equal(walked.order, "Gamma\nBeta\nAlpha\n");
+    // Already sent today: reported as skipped, not walked to.
+    walked = walkRun(["--run"], 0, { SCREEN_ORDER: "Gamma,Beta" }, { [`Alpha|${fixed("a")}`]: "2020-01-01T00:00:00Z" });
+    assert.equal(walked.order, "Gamma\nBeta\n");
+    assert.deepEqual(walked.details.skipped, [{ name: "Alpha", reason: "sent_today" }]);
+    // A row the walk found but that moved before the click gets one attempt, not a list walk.
+    fs.writeFileSync(path.join(dir, "row-tries"), "");
+    walked = walkRun(["--run"], 1, { SCREEN_ORDER: "Beta", FAIL_CHAT: "Beta", SCROLL_PAGES: "3" });
+    assert.equal(fs.readFileSync(path.join(dir, "row-tries"), "utf8"), "try\n");
+    assert.deepEqual(walked.details.failed.map((f) => f.name), ["Beta", "Alpha", "Gamma"]);
+    // Page without focus: everyone left is not tried (exit 2), not failed.
+    walked = walkRun(["--run"], 2, { NO_FOCUS: "1" });
+    assert.equal(walked.order, "");
+    assert.deepEqual(walked.details.failed, []);
+    assert.deepEqual(walked.details.untried, ["Alpha", "Beta", "Gamma"]);
 
     // Schedule turned off during the rescan: the retry stops, but the failure stays recorded.
     fs.writeFileSync(list, JSON.stringify({ names: ["Sample"], scheduled: true, identities: { Sample: avatar } }));

@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 
-const { S, ageDays, withinPickWindow, jsStartScan, JS_SCAN_RESULT, jsClickRow } = require("../scripts/lib/chrome");
+const { S, ageDays, withinPickWindow, jsStartScan, JS_SCAN_RESULT, jsClickRow, jsFirstDue } = require("../scripts/lib/chrome");
 
 function testPureFunctionsInEmptyContext() {
   const ctx = vm.createContext({});
@@ -259,8 +259,23 @@ function testClickRowAvatarAcrossCdnHosts() {
   assert.equal(otherClicks, 0);
 }
 
+// The fast-path walk picks the first due row in screen order and stops once a page is all old.
+function testFirstDueRow() {
+  const run = (rows, names) => JSON.parse(vm.runInContext(jsFirstDue(names), vm.createContext({
+    Date, String,
+    document: { querySelectorAll: (sel) => (sel === S.conversationItem ? rows : []) },
+  })));
+  const row = (name, time) => makeFakeRow({ name, time, top: 0, parentElement: null });
+  const screen = [row("Other", "刚刚"), row("Gamma", "刚刚"), row("Alpha", "昨天")];
+  assert.deepEqual(run(screen, ["Alpha", "Gamma"]), { due: "Gamma" });
+  assert.deepEqual(run(screen, ["Beta"]), {});
+  assert.deepEqual(run([row("Old1", "2025/03/01"), row("Old2", "2024/12/31")], ["Beta"]), { old: true });
+  assert.deepEqual(run([row("Old1", "2025/03/01"), row("Odd", "???")], ["Beta"]), {}, "an unreadable label counts as recent");
+}
+
 (async () => {
   testPureFunctionsInEmptyContext();
+  testFirstDueRow();
   testClickRowAvatarAcrossCdnHosts();
   await testConcurrentScanLease();
   await testWhitespaceAmbiguousScan();
