@@ -43,6 +43,10 @@ if (require.main !== module) {
     }
     if (js === require("../scripts/lib/chrome").JS_SCAN_RESULT) {
       if (process.env.REMOVE_LIST_DURING_SCAN) fs.unlinkSync(path.join(dir, "list.json"));
+      if (process.env.SCHEDULE_OFF_DURING_SCAN) {
+        const saved = JSON.parse(fs.readFileSync(path.join(dir, "list.json"), "utf8"));
+        fs.writeFileSync(path.join(dir, "list.json"), JSON.stringify({ ...saved, scheduled: false }));
+      }
       const items = process.env.HIDE_SAMPLE
         ? []
         : [{ name: "Sample", avatarSrc: process.env.SAMPLE_AVATAR || "", text: "", iconSrc: "" }];
@@ -55,8 +59,13 @@ if (require.main !== module) {
       if (process.env.EXTRA_DUP) ambiguous.push("Dup");
       return JSON.stringify({ items, partial: Boolean(process.env.SCAN_PARTIAL), ambiguous });
     }
+    if (js.includes("a.scrollTop=0;")) {
+      fs.appendFileSync(path.join(dir, "walk"), "top\n");
+      return "OK";
+    }
     if (js.includes("matches.length!==1")) {
-      if (process.env.AVATAR_CHANGED && js.includes('const AVATAR="https://example.invalid/fixture.png"')) return "AVATAR_MISMATCH";
+      fs.appendFileSync(path.join(dir, "walk"), "row\n");
+      if (process.env.AVATAR_CHANGED && js.includes('const AVATAR="https://example.invalid/fixture.png"')) return "AVATAR_MISMATCH https://example.invalid/now.png";
       const match = js.match(/const NAME=([^\n;]+);/);
       if (match && process.env.FAIL_CHAT === JSON.parse(match[1])) return "NOT_FOUND";
       if (match) currentChat = JSON.parse(match[1]);
@@ -219,13 +228,16 @@ if (require.main !== module) {
     fs.writeFileSync(state, JSON.stringify({ date: "2020-01-01", sent: {} }));
     status(["--run"], 0, { SAMPLE_AVATAR: avatar });
     assert.equal(JSON.parse(fs.readFileSync(list)).identities.Sample, avatar);
-    const scans = fs.readFileSync(path.join(dir, "scans"), "utf8");
+    let scans = fs.readFileSync(path.join(dir, "scans"), "utf8");
     const previousClicks = fs.readFileSync(clicks, "utf8");
     fs.writeFileSync(state, JSON.stringify({ date: "2020-01-01", sent: {} }));
+    // A mismatch tries one rescan; when that scan fails the chat stays failed with no click.
     const changed = status(["--run"], 1, { AVATAR_CHANGED: "1", SCAN_REFUSED: "1" });
     assert.match(changed.stdout, /refresh the saved list/);
     assert.equal(fs.readFileSync(clicks, "utf8"), previousClicks);
-    assert.equal(fs.readFileSync(path.join(dir, "scans"), "utf8"), scans);
+    assert.equal(fs.readFileSync(path.join(dir, "scans"), "utf8"), scans + "scan\n");
+    assert.equal(JSON.parse(fs.readFileSync(list)).identities.Sample, avatar);
+    scans += "scan\n";
 
     fs.writeFileSync(scheduleTime, "23:59");
     const atTime = { BEIJING_TEST_TIME: "2026-12-04T15:59:00Z", SCAN_REFUSED: "1" };
@@ -237,6 +249,30 @@ if (require.main !== module) {
     assert.equal(fs.readFileSync(clicks, "utf8"), previousClicks + "click\n");
     assert.equal(fs.readFileSync(path.join(dir, "scans"), "utf8"), scans);
     fs.unlinkSync(scheduleTime);
+
+    // A friend's changed avatar: one rescan saves the new avatar and the chat is still sent today.
+    // Saved-list order is not screen order, so every reuse lookup starts from the list top.
+    fs.writeFileSync(state, JSON.stringify({ date: "2020-01-01", sent: {} }));
+    fs.writeFileSync(path.join(dir, "walk"), "");
+    const clicksBeforeRescan = fs.readFileSync(clicks, "utf8");
+    const newAvatar = "https://example.invalid/new.png";
+    const rescued = status(["--run"], 0, { AVATAR_CHANGED: "1", SAMPLE_AVATAR: newAvatar });
+    assert.deepEqual(parseRunDetails(rescued.stdout), { failed: [], skipped: [], untried: [] });
+    assert.equal(fs.readFileSync(clicks, "utf8"), clicksBeforeRescan + "click\n");
+    assert.equal(fs.readFileSync(path.join(dir, "scans"), "utf8"), scans + "scan\n");
+    assert.equal(JSON.parse(fs.readFileSync(list)).identities.Sample, newAvatar);
+    const walk = fs.readFileSync(path.join(dir, "walk"), "utf8");
+    // fromTop lookup, mismatch, scan end, rescan scan-to-top, fromTop retry lookup.
+    assert.equal(walk, "top\nrow\ntop\ntop\nrow\n");
+
+    // Schedule turned off during the rescan: the retry stops, but the failure stays recorded.
+    fs.writeFileSync(list, JSON.stringify({ names: ["Sample"], scheduled: true, identities: { Sample: avatar } }));
+    fs.writeFileSync(state, JSON.stringify({ date: "2020-01-01", sent: {} }));
+    const clicksBeforeCut = fs.readFileSync(clicks, "utf8");
+    const cut = status(appScheduled, 1, { AVATAR_CHANGED: "1", SAMPLE_AVATAR: newAvatar, SCHEDULE_OFF_DURING_SCAN: "1" });
+    assert.deepEqual(parseRunDetails(cut.stdout).failed.map((f) => f.name), ["Sample"]);
+    assert.equal(fs.readFileSync(clicks, "utf8"), clicksBeforeCut);
+    assert.notEqual(JSON.parse(fs.readFileSync(state)).done, true);
 
     // 1. Legacy list with unseen friend must not persist all-null identities or skip next day.
     fs.writeFileSync(list, JSON.stringify({ names: ["OldFriend"], scheduled: true }));

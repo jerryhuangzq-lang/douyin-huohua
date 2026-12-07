@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 
-const { S, ageDays, withinPickWindow, jsStartScan, JS_SCAN_RESULT } = require("../scripts/lib/chrome");
+const { S, ageDays, withinPickWindow, jsStartScan, JS_SCAN_RESULT, jsClickRow } = require("../scripts/lib/chrome");
 
 function testPureFunctionsInEmptyContext() {
   const ctx = vm.createContext({});
@@ -235,8 +235,33 @@ async function testWhitespaceAmbiguousScan() {
   assert.deepEqual(result.items.map((item) => item.name), ["a b", "a\u00a0b", "c\u00a0d"]);
 }
 
+// Douyin serves one avatar from several CDN hosts; the row click must match by image key.
+function testClickRowAvatarAcrossCdnHosts() {
+  const av = (host, key) =>
+    `https://${host}.douyinpic.com/img/aweme-avatar/${key}~c5_168x168.webp?biz_tag=aweme_im&s=im_1&sc=avatar`;
+  const run = (savedSrc, pageSrc) => {
+    let clicks = 0;
+    const row = makeFakeRow({ name: "2430", time: "刚刚", avatarSrc: pageSrc, top: 0, parentElement: null });
+    row.scrollIntoView = () => {};
+    row.dispatchEvent = (ev) => { if (ev.type === "click") clicks++; };
+    const ctx = vm.createContext({
+      window: {},
+      String,
+      MouseEvent: class { constructor(type) { this.type = type; } },
+      document: { querySelectorAll: (sel) => (sel === S.conversationItem ? [row] : []) },
+    });
+    return [vm.runInContext(jsClickRow({ name: "2430", avatarSrc: savedSrc }), ctx), clicks];
+  };
+  const key = "tos-cn-avt-0015_957323d478bb5d78a9a64e042b4946ab";
+  assert.deepEqual(run(av("p11", key), av("p3", key)), ["CLICKED", 1]);
+  const [other, otherClicks] = run(av("p11", key), av("p11", "tos-cn-avt-0015_66dc168d96e3e6a4b81c45fa7e018349"));
+  assert.ok(other.startsWith("AVATAR_MISMATCH "), other);
+  assert.equal(otherClicks, 0);
+}
+
 (async () => {
   testPureFunctionsInEmptyContext();
+  testClickRowAvatarAcrossCdnHosts();
   await testConcurrentScanLease();
   await testWhitespaceAmbiguousScan();
   console.log("passed: empty-vm isolation, !matches(streakIcon) avatar lookup, and concurrent scanId lease cancellation, list-order scan result");

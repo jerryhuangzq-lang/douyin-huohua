@@ -2,7 +2,7 @@
 
 const { execFileSync } = require("child_process");
 const path = require("path");
-const { loadConfig, saveState, clearPending, takeScheduledSlot, releaseScheduledSlot, today } = require("./state");
+const { loadConfig, saveState, clearPending, takeScheduledSlot, releaseScheduledSlot, today, log } = require("./state");
 
 const CFG = loadConfig();
 const S = CFG.selectors;
@@ -289,12 +289,21 @@ async function ensureReady(full = false, onStage) {
   return scanAll(full);
 }
 
+// Douyin serves one avatar from several CDN hosts (p3/p11/p26) with varying query strings;
+// only the image key in the path identifies it.
+function avatarId(src) {
+  const raw = String(src || "");
+  const p = raw.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, "").split(/[?#]/)[0];
+  return p.slice(p.lastIndexOf("/") + 1).split("~")[0] || raw;
+}
+
 function jsClickRow(target) {
   return `(function(){${clickHelper}
     const S=${JSON.stringify(S)};
     const NAME=${JSON.stringify(target.name)};
     const AVATAR=${JSON.stringify(target.avatarSrc || "")};
     const normalizeTitle=${normalizeTitle.toString()};
+    const avatarId=${avatarId.toString()};
     // Same naming as the scan: the title node, else the first text line (rows without the title class).
     const nameOf=x=>{
       const nm=x.querySelector(S.nameText);
@@ -311,7 +320,7 @@ function jsClickRow(target) {
       const sameName=[...document.querySelectorAll(S.conversationItem)].filter(x=>normalizeTitle(nameOf(x))===normalized);
       if(sameName.length!==1)return 'AMBIGUOUS';
       const avatar=[...it.querySelectorAll('img')].find(x=>!x.matches(S.streakIcon));
-      if(!avatar||avatar.src!==AVATAR)return 'AVATAR_MISMATCH';
+      if(!avatar||avatarId(avatar.src)!==avatarId(AVATAR))return 'AVATAR_MISMATCH '+(avatar?avatar.src:'');
     }
     it.scrollIntoView({block:'center'});
     click(it);
@@ -356,13 +365,22 @@ async function waitChatOpen(target) {
 // Rows are clicked in scan order (top to bottom), so the list is not reset between targets:
 // the next target is on screen or further down. A sent chat jumps to the top and only shifts
 // rows above the remaining targets. At the bottom, restart from the top once, then give up.
-async function openByRow(target) {
-  let wrapped = false;
+// fromTop: targets are not in screen order (saved-list order), so walking on from the
+// current position would run past the 92-day window to the bottom; start each one from the top.
+async function openByRow(target, { fromTop = false } = {}) {
+  let wrapped = fromTop;
+  if (fromTop) {
+    runJs(SCROLL_LIST_TOP);
+    await sleep(500);
+  }
   // 400-page cap (~4800 rows) only guards against a scroller that never reports BOTTOM.
   for (let i = 0; i < 400; i++) {
     const row = runJs(jsClickRow(target));
     if (row === "AMBIGUOUS") throw new Error("Conversation name is ambiguous; refresh the saved list");
-    if (row === "AVATAR_MISMATCH") throw new Error("Saved conversation identity no longer matches; refresh the saved list");
+    if (String(row).startsWith("AVATAR_MISMATCH")) {
+      log(`avatar mismatch ${target.name}: saved ${target.avatarSrc} now ${String(row).slice(16) || "none"}`);
+      throw Object.assign(new Error("Saved conversation identity no longer matches; refresh the saved list"), { code: "IDENTITY_STALE" });
+    }
     if (row === "CLICKED") return true;
     let r = runJs(SCROLL_LIST_PAGE);
     if (r === "NO_SCROLLER") return false;
@@ -432,9 +450,9 @@ function openUrlInChrome(url) {
 }
 
 // Chats are only ever opened by walking the conversation list; IM search often hangs.
-async function openChat(target) {
+async function openChat(target, options) {
   await ensureFocus();
-  if (!(await openByRow(target))) {
+  if (!(await openByRow(target, options))) {
     const focused = hasFocus();
     return { ok: false, noFocus: !focused, reason: focused ? "not found in the chat list" : NO_FOCUS_REASON };
   }
@@ -467,8 +485,8 @@ async function sendTo(target, state, options) {
   }
 }
 
-async function sendToInner(target, state, { scheduled = false } = {}) {
-  const opened = await openChat(target);
+async function sendToInner(target, state, { scheduled = false, fromTop = false } = {}) {
+  const opened = await openChat(target, { fromTop });
   if (!opened.ok) return { ok: false, reason: `open chat: ${opened.reason}`, noFocus: opened.noFocus };
   const via = opened.via;
 
@@ -571,6 +589,7 @@ module.exports = {
   ensureMessagesReady,
   returnToList,
   jsClickRow,
+  avatarId,
   normalizeTitle,
   titleMatches,
   waitChatOpen,

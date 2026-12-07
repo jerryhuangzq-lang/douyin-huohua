@@ -44,6 +44,7 @@ const {
   focusTabByUrl,
   openUrlInChrome,
   sendTo,
+  avatarId,
 } = require("./lib/chrome");
 
 function classify(item) {
@@ -180,13 +181,49 @@ function pickerModel({ items, partial, ambiguous }, preferences) {
 function identitiesForSelection(names, scan, previous) {
   const duplicates = ambiguousNames(scan.items, scan.ambiguous);
   const avatars = new Map(scan.items.map(({ name, avatarSrc }) => [name, avatarSrc]));
+  // An avatar several chats share (Douyin's default one) cannot tell a same-name stranger
+  // apart, so such friends are never reused and always go through the full scan.
+  const keyCount = new Map();
+  for (const { avatarSrc } of scan.items) {
+    if (avatarSrc) keyCount.set(avatarId(avatarSrc), (keyCount.get(avatarId(avatarSrc)) || 0) + 1);
+  }
   return new Map([...names].map((name) => {
     if (duplicates.has(name)) return [name, null];
     const avatar = scan.partial
       ? previous?.get(name)
       : (avatars.has(name) ? avatars.get(name) : previous?.get(name));
+    if (avatar && keyCount.get(avatarId(avatar)) > 1) return [name, null];
     return [name, avatar || null];
   }));
+}
+
+function saveScannedIdentities(list, scan) {
+  const nextIdentities = identitiesForSelection(list.names, scan, list.identities);
+  const hasVerified = [...nextIdentities.values()].some(Boolean);
+  const changed = !list.identities
+    || nextIdentities.size !== list.identities.size
+    || [...nextIdentities].some(([name, avatar]) => list.identities.get(name) !== avatar);
+  if (!hasVerified || !changed) return;
+  const current = loadList();
+  if (current?.names.size === list.names.size && [...list.names].every((name) => current.names.has(name))
+      && current.scheduled === list.scheduled) {
+    saveList(list.names, list.scheduled, nextIdentities);
+  }
+}
+
+// Targets whose saved avatar no longer matched, re-identified by a full scan. Names not seen
+// with an avatar in the 92-day window stay failed rather than being opened unverified.
+async function rescanTargets(names, list, only) {
+  try {
+    log(`rescan: ${names.length} saved avatar(s) no longer match`);
+    const scan = await ensureReady(true);
+    if (scan.partial) throw new Error("rescan did not reach the end of the 92-day window");
+    if (!only) saveScannedIdentities(list, scan);
+    return listTargets(scan.items, new Set(names), scan.ambiguous).filter((t) => t.avatarSrc);
+  } catch (error) {
+    log(`rescan failed: ${error.message}`);
+    return [];
+  }
 }
 
 function savedPickerModel(preferences) {
@@ -415,6 +452,22 @@ function selfTest() {
     () => validateConfig({ ...validCopy, selectors: { ...validCopy.selectors, emojiItemImage: "  " } }),
     /missing or empty "selectors\.emojiItemImage"/
   );
+
+  const av = (host, key, q = "?biz_tag=aweme_im&from=3782654143&s=im_1&sc=avatar") =>
+    `https://${host}.douyinpic.com/img/aweme-avatar/${key}~c5_168x168.webp${q}`;
+  const k1 = "tos-cn-avt-0015_957323d478bb5d78a9a64e042b4946ab";
+  assert.equal(avatarId(av("p11", k1)), k1);
+  assert.equal(avatarId(av("p3", k1, "")), avatarId(av("p26", k1)), "same avatar on another CDN host");
+  assert.notEqual(avatarId(av("p11", k1)), avatarId(av("p11", "tos-cn-avt-0015_66dc168d96e3e6a4b81c45fa7e018349")));
+  assert.notEqual(avatarId("https://a.invalid/"), avatarId("https://b.invalid/"), "empty key falls back to the full URL");
+  assert.equal(avatarId(""), "");
+  const sharedScan = { partial: false, ambiguous: [], items: [
+    { name: "A", avatarSrc: av("p3", "default_key") },
+    { name: "B", avatarSrc: av("p11", "default_key") },
+    { name: "C", avatarSrc: av("p26", k1) },
+  ] };
+  assert.deepEqual([...identitiesForSelection(["A", "C"], sharedScan, null)], [["A", null], ["C", av("p26", k1)]],
+    "an avatar shared by several chats is not an identity");
 
   const cases = [
     [{ iconSrc: "x/gray_normal.png", text: "A\n[续火花]" }, { need: true, gray: true }],
@@ -744,20 +797,7 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
     const duplicates = ambiguousNames(items, ambiguous);
     selected = legacy ? legacyScheduleTargets(items, ambiguous) : listTargets(items, list.names, ambiguous);
     skippedNames = [...duplicates].filter((name) => (legacy || list.names.has(name)) && (!only || name === only));
-    if (!legacy && !dryRun && !only) {
-      const nextIdentities = identitiesForSelection(list.names, scan, list.identities);
-      const hasVerified = [...nextIdentities.values()].some(Boolean);
-      const changed = !list.identities
-        || nextIdentities.size !== list.identities.size
-        || [...nextIdentities].some(([name, avatar]) => list.identities.get(name) !== avatar);
-      if (hasVerified && changed) {
-        const current = loadList();
-        if (current?.names.size === list.names.size && [...list.names].every((name) => current.names.has(name))
-            && current.scheduled === list.scheduled) {
-          saveList(list.names, list.scheduled, nextIdentities);
-        }
-      }
-    }
+    if (!legacy && !dryRun && !only) saveScannedIdentities(list, scan);
   }
   const targets = selected.filter((t) => (!only || t.name === only) && !pending.includes(t.name));
   if (skippedNames.length) console.log(`同名已跳过：${skippedNames.join("、")}`);
@@ -790,46 +830,66 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
   log("run start");
   let noFocusStreak = 0;
   let untried = [];
-  for (const [idx, target] of targets.entries()) {
-    const currentList = loadList();
-    if (!legacy && !currentList) throw new Error("send list disappeared or became unreadable mid-run");
-    if (!(legacy && legacySchedule(scheduled, currentList))) {
-      if (scheduled && !currentList?.scheduled) {
-        console.log("定时已关闭，停止发送。");
-        break;
+  // Returns false when the run must stop (schedule turned off or no page focus).
+  const sendBatch = async (batch) => {
+    for (const [idx, target] of batch.entries()) {
+      const currentList = loadList();
+      if (!legacy && !currentList) throw new Error("send list disappeared or became unreadable mid-run");
+      if (!(legacy && legacySchedule(scheduled, currentList))) {
+        if (scheduled && !currentList?.scheduled) {
+          console.log("定时已关闭，停止发送。");
+          return false;
+        }
+        if (!currentList?.names.has(target.name)) continue;
       }
-      if (!currentList?.names.has(target.name)) continue;
+      const key = keyOf(target);
+      if (alreadySent.has(target.name)) {
+        log(`skip ${target.name}: already sent today`);
+        results.push({ name: target.name, ok: true, skipped: true });
+        continue;
+      }
+      let result;
+      try {
+        result = await sendTo(target, state, { scheduled, fromTop: canReuse });
+      } catch (error) {
+        // Once a click is reserved or state write fails, abort rather than continuing.
+        if (error.code === "DAY_CHANGED" || error.abortRun || state.pending?.includes(target.name)) throw error;
+        result = { ok: false, reason: error.message, stale: error.code === "IDENTITY_STALE" };
+      }
+      if (result.ok) {
+        clearPending(state, target.name);
+        alreadySent.add(target.name);
+        state.sent[key] = new Date().toISOString();
+        saveState(state);
+        log(`ok ${target.name}`);
+        results.push({ name: target.name, ok: true });
+      } else {
+        log(`fail ${target.name}: ${result.reason}`);
+        results.push({ name: target.name, ok: false, reason: result.reason, stale: result.stale });
+      }
+      noFocusStreak = !result.ok && result.noFocus ? noFocusStreak + 1 : 0;
+      if (noFocusStreak >= NO_FOCUS_LIMIT) {
+        untried = batch.slice(idx + 1).filter((t) => !alreadySent.has(t.name));
+        log(`abort: ${NO_FOCUS_LIMIT} targets in a row failed with no page focus; ${untried.length} not tried`);
+        return false;
+      }
     }
-    const key = keyOf(target);
-    if (alreadySent.has(target.name)) {
-      log(`skip ${target.name}: already sent today`);
-      results.push({ name: target.name, ok: true, skipped: true });
-      continue;
-    }
-    let result;
-    try {
-      result = await sendTo(target, state, { scheduled });
-    } catch (error) {
-      // Once a click is reserved or state write fails, abort rather than continuing.
-      if (error.code === "DAY_CHANGED" || error.abortRun || state.pending?.includes(target.name)) throw error;
-      result = { ok: false, reason: error.message };
-    }
-    if (result.ok) {
-      clearPending(state, target.name);
-      alreadySent.add(target.name);
-      state.sent[key] = new Date().toISOString();
-      saveState(state);
-      log(`ok ${target.name}`);
-      results.push({ name: target.name, ok: true });
-    } else {
-      log(`fail ${target.name}: ${result.reason}`);
-      results.push({ name: target.name, ok: false, reason: result.reason });
-    }
-    noFocusStreak = !result.ok && result.noFocus ? noFocusStreak + 1 : 0;
-    if (noFocusStreak >= NO_FOCUS_LIMIT) {
-      untried = targets.slice(idx + 1).filter((t) => !alreadySent.has(t.name));
-      log(`abort: ${NO_FOCUS_LIMIT} targets in a row failed with no page focus; ${untried.length} not tried`);
-      break;
+    return true;
+  };
+  const finished = await sendBatch(targets);
+  const stale = results.filter((r) => r.stale);
+  if (finished && canReuse && stale.length) {
+    // A changed avatar must not cost the friend today's streak: rescan once, refresh the saved
+    // identities and retry with the avatars seen now.
+    const retry = await rescanTargets(stale.map((r) => r.name), list, only);
+    if (retry.length) {
+      const retried = new Set(retry.map((t) => t.name));
+      const replaced = results.filter((r) => r.stale && retried.has(r.name));
+      results.splice(0, results.length, ...results.filter((r) => !replaced.includes(r)));
+      await sendBatch(retry);
+      // A retry cut short (schedule turned off, name removed) must not erase the recorded failure.
+      const accounted = new Set([...results, ...untried].map((r) => r.name));
+      results.push(...replaced.filter((r) => !accounted.has(r.name)));
     }
   }
 
