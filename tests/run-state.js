@@ -88,6 +88,7 @@ if (require.main !== module) {
     if (js.includes("NO_SCROLLER")) {
       if (!process.env.SCROLL_PAGES) return "NO_SCROLLER";
       pages++;
+      fs.appendFileSync(path.join(dir, "scrolls"), "page\n");
       return pages <= Number(process.env.SCROLL_PAGES) ? "MOVED" : "BOTTOM";
     }
     if (js.includes("[document.title,")) return JSON.stringify([currentChat, true]);
@@ -268,6 +269,16 @@ if (require.main !== module) {
     assert.equal(fs.readFileSync(path.join(dir, "scans"), "utf8"), scans);
     fs.unlinkSync(scheduleTime);
 
+    // Switched to an avatar another chat shares (Douyin default): still sent, and the cached
+    // identity is cleared so later days take the full scan instead of failing and rescanning.
+    fs.writeFileSync(state, JSON.stringify({ date: "2020-01-01", sent: {} }));
+    const shared = "https://example.invalid/default.png";
+    const sharedRun = status(["--run"], 0, { AVATAR_CHANGED: "1", SAMPLE_AVATAR: shared, OLD_FRIEND_AVATAR: shared });
+    assert.deepEqual(parseRunDetails(sharedRun.stdout).failed, []);
+    assert.equal(JSON.parse(fs.readFileSync(list)).identities.Sample, null);
+    scans += "scan\n";
+    fs.writeFileSync(list, JSON.stringify({ names: ["Sample"], scheduled: true, identities: { Sample: avatar } }));
+
     // A friend's changed avatar: one rescan saves the new avatar and the chat is still sent today.
     fs.writeFileSync(state, JSON.stringify({ date: "2020-01-01", sent: {} }));
     const clicksBeforeRescan = fs.readFileSync(clicks, "utf8");
@@ -312,8 +323,10 @@ if (require.main !== module) {
     assert.deepEqual(walked.details.skipped, [{ name: "Alpha", reason: "sent_today" }]);
     // A row the walk found but that moved before the click gets one attempt, not a list walk.
     fs.writeFileSync(path.join(dir, "row-tries"), "");
+    fs.writeFileSync(path.join(dir, "scrolls"), "");
     walked = walkRun(["--run"], 1, { SCREEN_ORDER: "Beta", FAIL_CHAT: "Beta", SCROLL_PAGES: "3" });
     assert.equal(fs.readFileSync(path.join(dir, "row-tries"), "utf8"), "try\n");
+    assert.equal(fs.readFileSync(path.join(dir, "scrolls"), "utf8"), "", "a missed click must not scroll the walk on");
     assert.deepEqual(walked.details.failed.map((f) => f.name), ["Beta", "Alpha", "Gamma"]);
     // Page without focus: everyone left is not tried (exit 2), not failed.
     walked = walkRun(["--run"], 2, { NO_FOCUS: "1" });

@@ -268,6 +268,11 @@ function testFirstDueRow() {
   const row = (name, time) => makeFakeRow({ name, time, top: 0, parentElement: null });
   const screen = [row("Other", "刚刚"), row("Gamma", "刚刚"), row("Alpha", "昨天")];
   assert.deepEqual(run(screen, ["Alpha", "Gamma"]), { due: "Gamma" });
+  const recycled = [
+    makeFakeRow({ name: "Alpha", time: "刚刚", top: 300, parentElement: null }),
+    makeFakeRow({ name: "Gamma", time: "刚刚", top: 100, parentElement: null }),
+  ];
+  assert.deepEqual(run(recycled, ["Alpha", "Gamma"]), { due: "Gamma" }, "screen position, not DOM order");
   assert.deepEqual(run(screen, ["Beta"]), {});
   assert.deepEqual(run([row("Old1", "2025/03/01"), row("Old2", "2024/12/31")], ["Beta"]), { old: true });
   assert.deepEqual(run([row("Old1", "2025/03/01"), row("Odd", "???")], ["Beta"]), {}, "an unreadable label counts as recent");

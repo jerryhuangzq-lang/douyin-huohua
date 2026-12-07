@@ -204,7 +204,9 @@ function saveScannedIdentities(list, scan) {
   const changed = !list.identities
     || nextIdentities.size !== list.identities.size
     || [...nextIdentities].some(([name, avatar]) => list.identities.get(name) !== avatar);
-  if (!hasVerified || !changed) return;
+  // A legacy list gains identities only once one is verified; a cached one is always refreshed,
+  // or an avatar that became shared would fail and rescan every day.
+  if (!changed || (!hasVerified && !list.identities)) return;
   const current = loadList();
   if (current?.names.size === list.names.size && [...list.names].every((name) => current.names.has(name))
       && current.scheduled === list.scheduled) {
@@ -955,7 +957,7 @@ async function processTargets({ state, scheduled, list, legacy, only, dryRun }) 
   console.log(`失败 (${failed.length}): ${failed.length ? "" : "无"}`);
   for (const f of failed) console.log(`  FAIL ${f.name}: ${f.reason}`);
   if (aborted) {
-    console.log(`中止: 连续 ${NO_FOCUS_LIMIT} 个目标页面没有焦点（Chrome 在后台、标签被切走或锁屏）。未处理 (${untried.length}): ${names(untried)}`);
+    console.log(`中止: 页面没有焦点（Chrome 在后台、标签被切走或锁屏）。未处理 (${untried.length}): ${names(untried)}`);
   }
   if (!(quietFailure && (failed.length || aborted))) notify(summary);
   if (aborted) process.exitCode = 2;

@@ -375,7 +375,9 @@ function jsFirstDue(names) {
       const lines=(x.innerText||'').split('\\n').map(s=>s.trim()).filter(Boolean);
       return ((nm?nm.textContent:lines[0])||'').trim();
     };
-    const rows=[...document.querySelectorAll(S.conversationItem)];
+    // A virtualised list can recycle row nodes out of DOM order: go by on-screen position.
+    const rows=[...document.querySelectorAll(S.conversationItem)]
+      .sort((a,b)=>a.getBoundingClientRect().top-b.getBoundingClientRect().top);
     const hit=rows.find(x=>NAMES.has(nameOf(x)));
     if(hit)return JSON.stringify({due:nameOf(hit)});
     const old=rows.length>0&&rows.every(x=>!withinPickWindow(ageDays(x.querySelector(S.timeStr)?.textContent),${PICK_DAYS}));
@@ -451,7 +453,7 @@ function walkDue(targets) {
 async function openByRow(target) {
   let wrapped = false;
   // 400-page cap (~4800 rows) only guards against a scroller that never reports BOTTOM.
-  for (let i = 0; i < (target.onScreen ? 1 : 400); i++) {
+  for (let i = 0; i < 400; i++) {
     const row = runJs(jsClickRow(target));
     if (row === "AMBIGUOUS") throw new Error("Conversation name is ambiguous; refresh the saved list");
     if (String(row).startsWith("AVATAR_MISMATCH")) {
@@ -459,6 +461,8 @@ async function openByRow(target) {
       throw Object.assign(new Error("Saved conversation identity no longer matches; refresh the saved list"), { code: "IDENTITY_STALE" });
     }
     if (row === "CLICKED") return true;
+    // Scrolling here would move the walk past other due rows on this page.
+    if (target.onScreen) return false;
     let r = runJs(SCROLL_LIST_PAGE);
     if (r === "NO_SCROLLER") return false;
     if (r === "BOTTOM") {
