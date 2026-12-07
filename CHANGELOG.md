@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-07 - v0.2.8
+
+- When the Douyin page has no focus, Chrome is now brought forward a second time with a longer wait (0.8 s, then 1.5 s) before the page counts as unfocused. A run started from the app's 立即发送 button no longer aborts about a second in because Chrome was slow to come forward. Applies to the scan, the list walk and the resend after a rescan.
+- v0.2.7's list-order walk was verified on a real Chrome run: all saved friends were sent in screen order.
+
 ## 2026-12-07 - v0.2.7
 
 - Fast path now follows today's chat list order: it walks the list once from the top and sends to every saved friend it reaches, instead of looking friends up one by one in saved-list order. It stops once a whole page is older than 92 days or at the bottom, then makes one more pass from the top for chats that moved up mid-run. It no longer scrolls on into last year's chats.
