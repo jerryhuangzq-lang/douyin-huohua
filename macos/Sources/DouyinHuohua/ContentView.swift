@@ -10,6 +10,9 @@ struct ContentView: View {
     @State private var detailsExpanded = false
     @State private var dailySendTime: Date?
     @State private var timeSaveError = false
+    @State private var automatic = AutomaticStatus(result: nil, ledger: nil)
+    @State private var automaticStatusTime = Date.now
+    @State private var automaticDetailsExpanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -22,23 +25,34 @@ struct ContentView: View {
         .padding(.bottom, 8)
         .frame(width: 420)
         .task {
-            model.refreshFriendList()
-            dailySendTime = DailySendTime.load()
+            refreshAutomaticStatus()
             model.refreshOnLaunch()
             #if DEBUG
             model.showDiagnosticPreview()
             if CommandLine.arguments.contains("--preview-chrome-guide") { showChromeGuide = true }
             #endif
         }
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(30))
+                } catch {
+                    return
+                }
+                refreshAutomaticStatus()
+            }
+        }
         .sheet(isPresented: $showChromeGuide) {
             ChromeGuideView { showChromeGuide = false }
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
-                model.updateScheduleStatus()
-                model.refreshFriendList()
-                dailySendTime = DailySendTime.load()
+                refreshAutomaticStatus()
             }
+        }
+        .onChange(of: model.state) { state in
+            if state == .idle { refreshAutomaticStatus() }
         }
         .onChange(of: model.lastDetails) { _ in
             detailsExpanded = false
@@ -177,9 +191,9 @@ struct ContentView: View {
         }
     }
 
-    private func detailsDisclosure(_ details: RunDetails) -> some View {
+    private func detailsDisclosure(_ details: RunDetails, expanded: Binding<Bool>? = nil) -> some View {
         let totalRows = details.failed.count + details.skipped.count + details.untried.count
-        return DisclosureGroup("查看名单", isExpanded: $detailsExpanded) {
+        return DisclosureGroup("查看名单", isExpanded: expanded ?? $detailsExpanded) {
             let content = VStack(alignment: .leading, spacing: 8) {
                 if !details.failed.isEmpty {
                     detailEntryGroup("失败", entries: details.failed, isFailure: true)
@@ -266,38 +280,75 @@ struct ContentView: View {
             Text("发送时间未保存，请重试").foregroundStyle(.red)
         }
 
-        if model.needsApproval {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("请在登录项中允许后台运行")
-                    .foregroundStyle(.orange)
-                Button("去登录项允许") { SMAppService.openSystemSettingsLoginItems() }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-            }
-        }
-        if model.scheduleMissingList {
-            Text("名单缺失或为空，已暂停定时发送")
-                .foregroundStyle(.orange)
-        }
-        if model.scheduleNeedsListMode {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("名单里设置的是手动模式，定时不会发送")
-                    .foregroundStyle(.orange)
-                Button("打开选好友页面切换", action: togglePicker)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(model.busy)
-            }
-        }
+        automaticStatus
         if let warning = model.refreshWarning {
             Text(warning).foregroundStyle(.orange)
         }
     }
 
+    private var automaticStatus: some View {
+        let listPaused = model.scheduleMissingList || model.scheduleNeedsListMode
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(automatic.message(
+                at: automaticStatusTime, time: dailySendTime, list: model.friendList,
+                enabled: model.scheduleOn, approval: model.needsApproval
+            ))
+            .foregroundStyle(model.needsApproval || listPaused ? Color.orange : Color.secondary)
+            if model.needsApproval {
+                Button("去登录项允许") { SMAppService.openSystemSettingsLoginItems() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            } else if listPaused {
+                Button("选择好友", action: togglePicker)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(model.busy)
+            }
+            if let result = automatic.result {
+                let started = AutomaticStatus.format(result.startedAt, as: "MM-dd HH:mm")
+                Text("上次自动检查 · \(started)（北京时间）").font(.caption)
+                if let summary = result.summary { Text(summary).font(.callout) }
+                if let reason = result.reason { Text(reason).font(.callout) }
+                if let hint = result.hint { Text(hint).font(.callout) }
+                if let details = result.details, details.hasAny {
+                    detailsDisclosure(details, expanded: $automaticDetailsExpanded)
+                }
+                if result.needsAutomationPermission == true, let url = ErrorAdvisor.automationSettingsURL {
+                    Button("打开自动化设置") { NSWorkspace.shared.open(url) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+                if result.reason == "Chrome 未开启 Apple 事件中的 JavaScript" {
+                    Button("看图示") { showChromeGuide = true }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+                if result.exitCode != 0 {
+                    Button("查看自动运行日志") {
+                        NSWorkspace.shared.open(ScheduledRun.logDirectory().appendingPathComponent("scheduled.log"))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
+        .foregroundStyle(.secondary)
+    }
+
+    private func refreshAutomaticStatus() {
+        model.updateScheduleStatus()
+        model.refreshFriendList()
+        dailySendTime = DailySendTime.load()
+        let next = AutomaticStatus.load()
+        if next.result != automatic.result { automaticDetailsExpanded = false }
+        automatic = next
+        automaticStatusTime = .now
+    }
+
     private func saveDailySendTime(_ date: Date?) {
         do {
             try DailySendTime.save(date)
-            dailySendTime = date
+            refreshAutomaticStatus()
             timeSaveError = false
         } catch {
             timeSaveError = true

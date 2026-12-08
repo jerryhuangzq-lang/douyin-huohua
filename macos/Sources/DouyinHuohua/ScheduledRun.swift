@@ -12,6 +12,12 @@ enum ScheduledRun {
         let outputLimit = maxLogBytes - header(at: startedAt, exitCode: .min).count
         var output = Data()
         let exitCode: Int32
+        var result: RunResult?
+        var details: RunDetails?
+        var failureLines: [String] = []
+        var reason: String?
+        var hint: String?
+        var needsAutomationPermission = false
 
         // A caught signal resets across exec; an ignored signal can leak into the child.
         let originalHandler = signal(SIGTERM, { _ in })
@@ -40,29 +46,69 @@ enum ScheduledRun {
             }
             defer { forwarding.cancel() }
             for await line in process.lines {
+                if line.stream == .stdout {
+                    if let summary = RunResult(output: line.text, date: startedAt) { result = summary }
+                    if let parsed = RunDetails(output: line.text) { details = parsed }
+                } else {
+                    failureLines.append(line.text)
+                    if failureLines.count > 20 { failureLines.removeFirst() }
+                }
                 output.append(contentsOf: (line.text + "\n").utf8)
                 if output.count > outputLimit {
                     output = recentLogLines(output, limit: outputLimit)
                 }
             }
             exitCode = await process.wait().exitCode
+            if exitCode != 0 {
+                let fatal = failureLines.last { $0.hasPrefix("fatal:") }
+                    .flatMap { ErrorAdvisor.advise(exitCode: exitCode, outputLines: [$0]) }
+                if let advice = fatal ?? ErrorAdvisor.advise(exitCode: exitCode, outputLines: failureLines) {
+                    reason = advice.title
+                    hint = advice.steps.first
+                    needsAutomationPermission = advice.settingsURL != nil &&
+                        advice.settingsURL == ErrorAdvisor.automationSettingsURL
+                } else if details?.untried.isEmpty == false ||
+                            details?.failed.contains(where: { $0.reason.contains("no focus") }) == true {
+                    reason = "Chrome 未就绪"
+                    hint = "请保持 Chrome 打开、停在抖音私信页面，并让屏幕亮着。"
+                } else if details?.failed.isEmpty == false {
+                    reason = "有会话发送失败"
+                }
+            }
         } catch {
             output = Data("Unable to start scheduled run: \(error.localizedDescription)\n".utf8)
             exitCode = 2
+            reason = "无法启动续火花任务"
         }
 
         do {
-            let override = [environment["HUOHUA_LOG_DIR"], environment["HUOHUA_SCHEDULED_LOG_DIR"]]
-                .compactMap { $0 }.first { !$0.isEmpty }
-            let directory = override.map { URL(fileURLWithPath: $0, isDirectory: true) }
-                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DouyinHuohua")
             var entry = header(at: startedAt, exitCode: exitCode)
             entry.append(recentLogLines(output, limit: outputLimit))
-            try writeLog(entry, in: directory)
+            try writeLog(entry, in: logDirectory(environment: environment))
         } catch {
             try? FileHandle.standardError.write(contentsOf: Data("Unable to write scheduled log: \(error.localizedDescription)\n".utf8))
         }
+        if let snapshot = AutomaticRunResult(
+            startedAt: startedAt, exitCode: exitCode, result: result, details: details,
+            reason: reason, hint: hint, needsAutomationPermission: needsAutomationPermission
+        ) {
+            let directory = environment["HUOHUA_HOME"].flatMap {
+                $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true)
+            } ?? FriendList.directory
+            do {
+                try snapshot.save(in: directory)
+            } catch {
+                try? FileHandle.standardError.write(contentsOf: Data("Unable to save automatic result: \(error.localizedDescription)\n".utf8))
+            }
+        }
         return exitCode
+    }
+
+    static func logDirectory(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        let override = [environment["HUOHUA_LOG_DIR"], environment["HUOHUA_SCHEDULED_LOG_DIR"]]
+            .compactMap { $0 }.first { !$0.isEmpty }
+        return override.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DouyinHuohua")
     }
 
     private static func header(at date: Date, exitCode: Int32) -> Data {
